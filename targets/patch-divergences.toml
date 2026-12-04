@@ -1,0 +1,6 @@
+# Approved intended divergences for the patch target.
+# A person added each row. The harness suggests this class instead of a port bug.
+
+[[divergence]]
+input = "issue-75-dry-run.diff"
+reason = "GNU patch --dry-run fails the second hunk for the same file. patch-rs keeps the dry-run result and would apply it."

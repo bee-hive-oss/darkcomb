@@ -1,0 +1,260 @@
+"""Run one input through GNU and the port, in a fresh directory, with a timeout."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from darkcomb.config import load_target
+from darkcomb.diff.compare import differences, load_divergences, suggest_class
+
+# GNU patch 2.8.1 hangs on this shape only as `patch -i INPUT f`. The same
+# bytes on stdin with -p0 exit immediately. `a`, `b`, `c` is the file that
+# reaches that hang for a `3d2` / `.` fragment. The hang also needs `ed`
+# on PATH; without it GNU exits 2 instead of looping.
+_HEADERLESS_SEED = b"a\nb\nc\n"
+_HEADER_PREFIXES = (b"--- ", b"+++ ", b"diff ", b"*** ", b"Index:")
+
+
+@dataclass(frozen=True)
+class Plan:
+    args: tuple[str, ...]
+    stdin_path: Path | None
+    seeds: tuple[tuple[str, bytes], ...]
+
+
+def plan_input(path: Path, config: dict[str, Any]) -> Plan:
+    """Choose argv and seed files for one input."""
+    sidecar = path.with_suffix(".args")
+    if sidecar.is_file():
+        return _plan_from_sidecar(path, sidecar)
+    if not has_diff_header(path.read_bytes()):
+        return Plan(
+            args=("-i", str(path.resolve()), "f"),
+            stdin_path=None,
+            seeds=(("f", _HEADERLESS_SEED),),
+        )
+    args = tuple(
+        part.replace("{input}", str(path.resolve()))
+        for part in config["invoke"]
+        if part != "{binary}"
+    )
+    stdin_path = path if config.get("input") == "stdin" else None
+    return Plan(args=args, stdin_path=stdin_path, seeds=())
+
+
+def has_diff_header(data: bytes) -> bool:
+    """True when the first non-empty line looks like a unified, context, or git diff."""
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        return line.startswith(_HEADER_PREFIXES)
+    return False
+
+
+def run_folder(
+    root: Path,
+    target: str,
+    inputs: Path,
+    *,
+    timeout: float | None = None,
+    gnu_binary: str | None = None,
+    port_binary: str | None = None,
+) -> dict[str, Any]:
+    """Run every input and return a JSON-ready report. A hang is a timeout."""
+    config = load_target(root, target)
+    gnu = gnu_binary or os.environ.get("DARKCOMB_GNU_BINARY") or config["gnu_binary"]
+    port = port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    limit = float(config["timeout_seconds"] if timeout is None else timeout)
+    _require_binary(gnu)
+    _require_binary(port)
+    files = _input_files(inputs)
+    if not files:
+        raise SystemExit(f"no inputs in {inputs}")
+    approved = load_divergences(root, target)
+    cases = [
+        _run_case(path, config, gnu, port, limit, approved) for path in files
+    ]
+    return {"schema": "darkcomb.diff.v1", "target": target, "cases": cases}
+
+
+def _run_case(
+    path: Path,
+    config: dict[str, Any],
+    gnu: str,
+    port: str,
+    timeout: float,
+    approved: dict[str, str],
+) -> dict[str, Any]:
+    plan = plan_input(path, config)
+    gnu_run = _run_binary(gnu, plan, timeout)
+    port_run = _run_binary(port, plan, timeout)
+    label = suggest_class(path.name, gnu_run, port_run, approved)
+    case: dict[str, Any] = {
+        "input": path.name,
+        "class": label,
+        "confirmed": label == "intended divergence",
+        "agree": label == "agree",
+        "differences": differences(gnu_run, port_run),
+        "gnu": _public_run(gnu, plan, gnu_run),
+        "port": _public_run(port, plan, port_run),
+    }
+    if path.name in approved:
+        case["divergence_reason"] = approved[path.name]
+    return case
+
+
+def _run_binary(binary: str, plan: Plan, timeout: float) -> dict[str, Any]:
+    work = Path(tempfile.mkdtemp(prefix="darkcomb-diff-"))
+    try:
+        for name, content in plan.seeds:
+            dest = work / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        timed_out, code, stdout, stderr = _execute(
+            [binary, *plan.args],
+            work,
+            plan.stdin_path,
+            timeout,
+        )
+        return {
+            "timeout": timed_out,
+            "exit_code": code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "files": _snapshot(work),
+        }
+    finally:
+        shutil.rmtree(work)
+
+
+def _execute(
+    argv: list[str],
+    cwd: Path,
+    stdin_path: Path | None,
+    timeout: float,
+) -> tuple[bool, int | None, bytes, bytes]:
+    stdin_fh = stdin_path.open("rb") if stdin_path is not None else None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    finally:
+        if stdin_fh is not None:
+            stdin_fh.close()
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        stdout, stderr = proc.communicate()
+        return True, None, stdout, stderr
+    return False, proc.returncode, stdout, stderr
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """Stop the binary and every child. A hang must not stay running."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+
+
+def _snapshot(work: Path) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    for dirpath, dirnames, filenames in os.walk(work):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            rel = path.relative_to(work).as_posix()
+            if path.is_symlink():
+                found[rel] = b"symlink:" + os.readlink(path).encode()
+                continue
+            found[rel] = path.read_bytes()
+    return found
+
+
+def _public_run(binary: str, plan: Plan, run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "argv": [binary, *plan.args],
+        "timeout": run["timeout"],
+        "exit_code": run["exit_code"],
+        "stdout": _text(run["stdout"]),
+        "stderr": _text(run["stderr"]),
+        "files": [
+            {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in sorted(run["files"].items())
+        ],
+    }
+
+
+def _text(data: bytes) -> str:
+    shown = data[:4000]
+    text = shown.decode("utf-8", errors="replace")
+    if len(data) > 4000:
+        return text + "\n... truncated"
+    return text
+
+
+def _input_files(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        raise SystemExit(f"inputs directory is missing: {folder}")
+    return sorted(
+        path
+        for path in folder.iterdir()
+        if path.is_file() and not path.name.endswith(".args")
+    )
+
+
+def _plan_from_sidecar(path: Path, sidecar: Path) -> Plan:
+    try:
+        data = tomllib.loads(sidecar.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"bad args file: {sidecar}: {exc}") from exc
+    raw_args = data.get("args", [])
+    if type(raw_args) is not list or any(type(item) is not str for item in raw_args):
+        raise SystemExit(f"bad args file: {sidecar}: args must be a list of strings")
+    seeds_table = data.get("seed", {})
+    if type(seeds_table) is not dict:
+        raise SystemExit(f"bad args file: {sidecar}: seed must be a table")
+    seeds: list[tuple[str, bytes]] = []
+    for name, text in seeds_table.items():
+        _check_seed_name(name)
+        if type(text) is not str:
+            raise SystemExit(f"bad args file: {sidecar}: seed {name} must be a string")
+        seeds.append((name, text.encode("utf-8")))
+    use_stdin = data.get("stdin", True)
+    if type(use_stdin) is not bool:
+        raise SystemExit(f"bad args file: {sidecar}: stdin must be a boolean")
+    args = tuple(part.replace("{input}", str(path.resolve())) for part in raw_args)
+    return Plan(
+        args=args,
+        stdin_path=path if use_stdin else None,
+        seeds=tuple(sorted(seeds)),
+    )
+
+
+def _check_seed_name(name: str) -> None:
+    path = Path(name)
+    if name == "" or path.is_absolute() or ".." in path.parts:
+        raise SystemExit(f"seed path is not inside the work dir: {name}")
+
+
+def _require_binary(path: str) -> None:
+    binary = Path(path)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise SystemExit(f"binary is missing or not executable: {path}")
+
+

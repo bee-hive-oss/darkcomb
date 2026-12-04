@@ -1,0 +1,23 @@
+# targets/ed.toml
+# Draft paths, same schema as targets/patch.toml. The loader is unchanged.
+name = "ed"
+gnu_version = "1.22.6"
+gnu_binary = "/opt/gnu/ed-1.22.6/bin/ed"
+port_binary = "/opt/ports/ed-rs/target/release/ed-rs"
+test_suite = "tests/run_gnu_testsuite.sh" # baseline only, draft path
+timeout_seconds = 10
+
+# The script is fed on stdin.
+invoke = ["{binary}"]
+input = "stdin"
+
+[fuzz]
+afl = true
+libfuzzer_hook = "hooks/ed_parse.c"
+cargo_fuzz = true
+generator = "generators/ed.py"
+no_seed_side_run = true
+directed = false
+
+[run]
+chunk_minutes = 60

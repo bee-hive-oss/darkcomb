@@ -1,0 +1,22 @@
+# targets/patch.toml
+name = "patch"
+gnu_version = "2.8.1"
+gnu_binary = "/opt/gnu/patch-2.8.1/bin/patch"
+port_binary = "/opt/ports/patch-rs/target/release/patch"
+test_suite = "tests/run_gnu_testsuite.sh" # baseline only
+timeout_seconds = 10
+
+# How to run one input: the input file is fed on stdin, run in a fresh temp dir.
+invoke = ["{binary}", "-p0"]
+input = "stdin"
+
+[fuzz]
+afl = true # AFL++ on the unchanged GNU binary
+libfuzzer_hook = "hooks/patch_parse.c" # libFuzzer hook for patch's parser
+cargo_fuzz = true # Rust port side
+generator = "generators/patch.py" # grammar based seed generator (main run)
+no_seed_side_run = true
+directed = false # AFLGo style steering, later
+
+[run]
+chunk_minutes = 60 # any size, under the 6 hour job cap

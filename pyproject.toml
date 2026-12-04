@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "darkcomb"
+version = "0.1.0"
+description = "Aimed bug hunting in code no test reaches"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-or-later"
+authors = [
+    { name = "Bee" },
+    { name = "Grok Bot" },
+    { name = "Nori" },
+]
+dependencies = []
+
+[project.scripts]
+darkcomb = "darkcomb.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["darkcomb*"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

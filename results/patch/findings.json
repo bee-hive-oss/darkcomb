@@ -1,0 +1,13 @@
+{
+  "schema": "darkcomb.findings.v1",
+  "target": "patch",
+  "findings": [
+    {
+      "fingerprint": "af7c68b0d15d2b316e9c1c21b258012b26d1038965b27802290de42275b63276",
+      "location": "issue-19-hang.diff",
+      "failure_type": "timeout",
+      "count": 3,
+      "example_sha256": "49c81f0f66325b2e417b4af4bf95ee0bb7e9c29cdd35ed934c9c13e6fdcc4af9"
+    }
+  ]
+}

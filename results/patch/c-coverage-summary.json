@@ -1,0 +1,36 @@
+{
+  "schema": "darkcomb.coverage-summary.v1",
+  "target": "patch",
+  "side": "c",
+  "lines": {
+    "hit": 3088,
+    "found": 4058,
+    "percent": 76.1
+  },
+  "branches": {
+    "hit": 2184,
+    "found": 3363,
+    "percent": 64.9
+  },
+  "scoreboard": {
+    "lines_percent": 76.4,
+    "branches_percent": 65.3
+  },
+  "matches_scoreboard": false,
+  "gap": "This run measured 76.1% lines (3088 of 4058) and 64.9% branches (2184 of 3363) with gcov, cross-checked with lcov on src/*.c (headers, gnulib, and system includes excluded) of GNU patch 2.8.1 (tarball 0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff). patch-rs SCOREBOARD.md quotes 76.4% lines and 65.3% branches for the GNU original, from that repo's GitHub coverage run. This run is GNU patch 2.8.1's own test suite (2 expected failures, which still execute) after a --coverage build. Headers, gnulib, and system includes are not in the percentage. The GitHub run's compiler and file filter are not the same: lines differ by 0.3 points and branches by 0.4 points. The scoreboard figures stay in this summary so the gap stays visible.",
+  "dark_spots": 2149,
+  "gnu_version": "2.8.1",
+  "tarball_sha256": "0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff",
+  "source_filter": "src/*.c (headers, gnulib, and system includes excluded)",
+  "tool": "gcov+lcov",
+  "lcov_unfiltered": {
+    "lines_hit": 3265,
+    "lines_found": 4321,
+    "lines_percent": 75.6,
+    "branches_hit": 2290,
+    "branches_found": 3547,
+    "branches_percent": 64.6
+  },
+  "runner": "container",
+  "make_check_exit": 0
+}

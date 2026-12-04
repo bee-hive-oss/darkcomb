@@ -1,0 +1,6 @@
+# Seed f, then read this diff on stdin.
+args = ["--dry-run", "-p0"]
+stdin = true
+
+[seed]
+f = "1\n"

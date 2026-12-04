@@ -1,0 +1,26 @@
+# Coverage image for GNU patch. The root Containerfile is the check image and
+# is not used here. The tarball download happens in this build. The test run
+# (`podman run --network=none`) does not fetch anything.
+FROM docker.io/library/debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl make gcc libc6-dev \
+        ed diffutils lcov \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG PATCH_VERSION=2.8.1
+ARG PATCH_SHA256=0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff
+
+RUN curl -fsSL -o /tmp/patch.tar.gz \
+        "https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz" \
+    && echo "${PATCH_SHA256}  /tmp/patch.tar.gz" | sha256sum -c \
+    && mkdir -p /opt/src \
+    && tar -xzf /tmp/patch.tar.gz -C /opt/src \
+    && cd "/opt/src/patch-${PATCH_VERSION}" \
+    && ./configure --prefix="/opt/gnu/patch-${PATCH_VERSION}" CFLAGS="--coverage -O0 -g" \
+    && make -j"$(nproc)" \
+    && rm -f /tmp/patch.tar.gz
+
+WORKDIR /opt/src/patch-2.8.1

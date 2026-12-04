@@ -1,0 +1,9 @@
+# darkcomb repo index: the one per-repo settings file, read from main.
+[publish]
+github = "bee-hive-oss/darkcomb"
+
+[scoreboard]
+auto = false                      # no automatic SCOREBOARD.md rows
+
+[tests]
+command = "./check.sh"            # the test command

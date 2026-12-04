@@ -14,6 +14,11 @@
 # A caller directory that is missing, empty, or only an empty or one-line
 # fallback does not replace that corpus. Originals are staged in the work
 # directory so `patch -p0` can open them.
+#
+# After the chunk, the queue is unioned with the corpus the run started
+# from and written to OUT/corpus. A result that drops a starting file is
+# refused. The helper is darkcomb.corpus.grow. The fuzz image has no
+# Python, so the same rule is also written in shell below.
 set -eu
 
 # True for an empty file or one line that is not a diff header.
@@ -31,6 +36,45 @@ one_line_fallback() {
 		return 1
 	fi
 	return 0
+}
+
+# Union START with queue files. Keep every starting file. Refuse a shrink.
+publish_corpus() {
+	start=$1
+	queue=$2
+	dest=$3
+	repo=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+	if command -v python3 >/dev/null 2>&1; then
+		PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" \
+			python3 -m darkcomb.corpus.grow "$start" "$queue" "$dest"
+		return
+	fi
+	mkdir -p "$dest"
+	start_n=0
+	for input in "$start"/*; do
+		[ -f "$input" ] || continue
+		cp -a "$input" "$dest/$(basename "$input")"
+		start_n=$((start_n + 1))
+	done
+	for dir in "$queue/queue" "$queue"/*/queue; do
+		[ -d "$dir" ] || continue
+		for input in "$dir"/*; do
+			[ -f "$input" ] || continue
+			base=$(basename "$input")
+			if [ ! -e "$dest/$base" ]; then
+				cp -a "$input" "$dest/$base"
+			fi
+		done
+	done
+	dest_n=0
+	for input in "$dest"/*; do
+		[ -f "$input" ] || continue
+		dest_n=$((dest_n + 1))
+	done
+	if [ "$dest_n" -lt "$start_n" ]; then
+		echo "corpus shrink refused" >&2
+		exit 2
+	fi
 }
 
 OUT=${1:?output directory}
@@ -159,4 +203,5 @@ for dir in "$OUT/afl"/*/crashes "$OUT/afl"/*/hangs "$OUT/afl"/crashes "$OUT/afl"
 		cp "$input" "$OUT/crashes/${label}-$(basename "$input")"
 	done
 done
+publish_corpus "$INPUTS" "$OUT/afl" "$OUT/corpus"
 exit "$status"

@@ -1,6 +1,10 @@
 # AFL++ image for GNU patch. The root Containerfile is the check image and
 # is not used here. The tarball download happens in this build. The fuzz run
 # (`podman run --network=none`) does not fetch anything and reads no tokens.
+#
+# Two binaries share that tarball pin. The main fuzzer uses the ASan+UBSan
+# build. Each secondary uses the plain build. The image env keeps the
+# sanitizers on for the main instance.
 FROM docker.io/library/debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -21,10 +25,16 @@ RUN curl -fsSL -o /tmp/patch.tar.gz \
     && echo "${PATCH_SHA256}  /tmp/patch.tar.gz" | sha256sum -c \
     && mkdir -p /opt/src \
     && tar -xzf /tmp/patch.tar.gz -C /opt/src \
+    && cp -a "/opt/src/patch-${PATCH_VERSION}" "/opt/src/patch-${PATCH_VERSION}-plain" \
     && cd "/opt/src/patch-${PATCH_VERSION}" \
     && ./configure --prefix="/opt/gnu/patch-${PATCH_VERSION}" CC=afl-clang-fast CFLAGS="-O1 -g" \
     && make -j"$(nproc)" \
     && make install \
+    && cd "/opt/src/patch-${PATCH_VERSION}-plain" \
+    && env -u AFL_USE_ASAN -u AFL_USE_UBSAN \
+        ./configure --prefix="/opt/gnu/patch-${PATCH_VERSION}-plain" CC=afl-clang-fast CFLAGS="-O1 -g" \
+    && env -u AFL_USE_ASAN -u AFL_USE_UBSAN make -j"$(nproc)" \
+    && env -u AFL_USE_ASAN -u AFL_USE_UBSAN make install \
     && rm -f /tmp/patch.tar.gz
 
 WORKDIR /opt/src/patch-2.8.1

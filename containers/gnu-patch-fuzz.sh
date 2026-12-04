@@ -1,6 +1,8 @@
 #!/bin/sh
-# Build an AddressSanitizer plus UndefinedBehaviorSanitizer AFL++ binary of
-# GNU patch 2.8.1 when it is not already installed, then run one chunk.
+# Build GNU patch 2.8.1 when the binaries are not already installed, then
+# run one chunk. The main instance is an AddressSanitizer plus
+# UndefinedBehaviorSanitizer AFL++ build. One plain build, from the same
+# tarball pin, feeds one secondary per remaining core.
 #
 # The tarball pin matches containers/gnu-patch-coverage.sh. A container build
 # does the download. `podman run --network=none` does not fetch and reads no
@@ -77,6 +79,45 @@ publish_corpus() {
 	fi
 }
 
+# mode is san or plain. san keeps ASan and UBSan. plain clears them.
+build_patch() {
+	tree=$1
+	prefix=$2
+	mode=$3
+	(
+		cd "$tree"
+		if [ "$mode" = san ]; then
+			export AFL_USE_ASAN=1
+			export AFL_USE_UBSAN=1
+		else
+			unset AFL_USE_ASAN
+			unset AFL_USE_UBSAN
+		fi
+		./configure --prefix="$prefix" CC="${CC:-afl-clang-fast}" CFLAGS="-O1 -g"
+		make -j"$(nproc)"
+		make install
+	)
+}
+
+# Print one AFL log. The first calibration warning stays. Repeats are counted.
+# Errors, crashes, hangs, and sanitizer lines are not that pattern.
+show_fuzz_log() {
+	log=$1
+	[ -f "$log" ] || return 0
+	awk '
+		/\[!\] WARNING: instability detected during calibration/ {
+			count++
+			if (count == 1) print
+			next
+		}
+		{ print }
+		END {
+			if (count > 1)
+				printf "suppressed %d repeated instability calibration warnings\n", count - 1
+		}
+	' "$log"
+}
+
 OUT=${1:?output directory}
 SEEDS=${2:?seeds directory}
 MINUTES=${3:?chunk minutes}
@@ -85,7 +126,9 @@ VERSION=2.8.1
 SHA256=0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff
 URL="https://ftpmirror.gnu.org/gnu/patch/patch-${VERSION}.tar.gz"
 PREFIX="/opt/gnu/patch-${VERSION}"
+PLAIN_PREFIX="/opt/gnu/patch-${VERSION}-plain"
 BINARY="${PREFIX}/bin/patch"
+PLAIN_BINARY="${PLAIN_PREFIX}/bin/patch"
 
 case $MINUTES in
 	''|*[!0-9]*)
@@ -98,7 +141,7 @@ if [ "$MINUTES" -lt 1 ]; then
 	exit 2
 fi
 
-if [ ! -x "$BINARY" ]; then
+if [ ! -x "$BINARY" ] || [ ! -x "$PLAIN_BINARY" ]; then
 	TREE=${DARKCOMB_PATCH_TREE:-/tmp/darkcomb-patch-${VERSION}}
 	parent=$(dirname "$TREE")
 	mkdir -p "$parent"
@@ -123,14 +166,16 @@ if [ ! -x "$BINARY" ]; then
 		rm -rf "$TREE"
 		mv "$extracted" "$TREE"
 	fi
-	(
-		cd "$TREE"
-		export AFL_USE_ASAN=1
-		export AFL_USE_UBSAN=1
-		./configure --prefix="$PREFIX" CC="${CC:-afl-clang-fast}" CFLAGS="-O1 -g"
-		make -j"$(nproc)"
-		make install
-	)
+	if [ ! -x "$BINARY" ]; then
+		rm -rf "${TREE}-san"
+		cp -a "$TREE" "${TREE}-san"
+		build_patch "${TREE}-san" "$PREFIX" san
+	fi
+	if [ ! -x "$PLAIN_BINARY" ]; then
+		rm -rf "${TREE}-plain"
+		cp -a "$TREE" "${TREE}-plain"
+		build_patch "${TREE}-plain" "$PLAIN_PREFIX" plain
+	fi
 fi
 
 mkdir -p "$OUT"
@@ -182,32 +227,67 @@ if [ -d "$SEEDS" ] && [ "$SEEDS" != "$INPUTS" ] && [ "$SEEDS" != "$CORPUS" ]; th
 fi
 
 export AFL_SKIP_CPUFREQ=1
+# GitHub runners often cannot bind a core. Keep affinity off so that miss
+# does not abort the run. Instances still start.
 export AFL_NO_AFFINITY=1
+# A core_pattern pipe aborts AFL before the first exec. GitHub runners use
+# that pattern. Keep the run going.
+export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+export AFL_USE_ASAN=1
+export AFL_USE_UBSAN=1
 export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:symbolize=0}"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
 LIMIT=$((MINUTES * 60))
+cores=$(nproc)
+if [ "$cores" -lt 1 ]; then
+	cores=1
+fi
+secondaries=$((cores - 1))
 cd "$WORK"
-LOG=$OUT/afl-fuzz.log
+# One -M main on the sanitizer binary. One -S secondary per remaining core
+# on the plain binary. nproc 1 starts only the main. Every instance shares
+# -o "$OUT/afl" and still passes -p0 and -m none.
+echo "afl main plus $secondaries secondaries"
 set +e
-afl-fuzz -i "$INPUTS" -o "$OUT/afl" -V "$LIMIT" -m none -- "$BINARY" -p0 >"$LOG" 2>&1
+afl-fuzz -i "$INPUTS" -o "$OUT/afl" -M main -V "$LIMIT" -m none -- "$BINARY" -p0 \
+	>"$OUT/afl-fuzz.log" 2>&1 &
+main_pid=$!
+sec_pids=""
+# Give the main instance a moment to create the shared sync dir. A missing
+# directory does not abort the run; the secondaries still start.
+if [ "$secondaries" -gt 0 ]; then
+	waited=0
+	while [ "$waited" -lt 10 ] && [ ! -d "$OUT/afl/main" ]; do
+		sleep 1
+		waited=$((waited + 1))
+	done
+fi
+i=1
+while [ "$i" -le "$secondaries" ]; do
+	env -u AFL_USE_ASAN -u AFL_USE_UBSAN \
+		afl-fuzz -i "$INPUTS" -o "$OUT/afl" -S "secondary$i" -V "$LIMIT" -m none \
+		-- "$PLAIN_BINARY" -p0 \
+		>"$OUT/afl-fuzz-secondary$i.log" 2>&1 &
+	sec_pids="$sec_pids $!"
+	i=$((i + 1))
+done
+wait "$main_pid"
 status=$?
+for pid in $sec_pids; do
+	wait "$pid"
+	sec_status=$?
+	if [ "$status" -eq 0 ]; then
+		status=$sec_status
+	fi
+done
 set -e
 # The full AFL log stays in the file. The run log prints it once, but
-# repeated calibration warnings are counted instead of copied. Errors,
-# crashes, hangs, and sanitizer lines are not matched by that pattern,
-# so they still print. fuzzer_stats is the short summary.
-awk '
-	/\[!\] WARNING: instability detected during calibration/ {
-		count++
-		if (count == 1) print
-		next
-	}
-	{ print }
-	END {
-		if (count > 1)
-			printf "suppressed %d repeated instability calibration warnings\n", count - 1
-	}
-' "$LOG"
+# repeated calibration warnings are counted instead of copied.
+for log in "$OUT/afl-fuzz.log" "$OUT"/afl-fuzz-secondary*.log; do
+	[ -f "$log" ] || continue
+	echo "afl log $log"
+	show_fuzz_log "$log"
+done
 echo "afl-fuzz exit $status"
 for stats in "$OUT/afl"/*/fuzzer_stats "$OUT/afl"/fuzzer_stats; do
 	[ -f "$stats" ] || continue

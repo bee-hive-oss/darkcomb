@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl make gcc libc6-dev \
-        clang llvm afl++ \
+        clang llvm afl++ libclang-rt-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ARG PATCH_VERSION=2.8.1

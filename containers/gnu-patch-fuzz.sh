@@ -187,10 +187,33 @@ export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:symbolize=0}"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
 LIMIT=$((MINUTES * 60))
 cd "$WORK"
+LOG=$OUT/afl-fuzz.log
 set +e
-afl-fuzz -i "$INPUTS" -o "$OUT/afl" -V "$LIMIT" -m none -- "$BINARY" -p0
+afl-fuzz -i "$INPUTS" -o "$OUT/afl" -V "$LIMIT" -m none -- "$BINARY" -p0 >"$LOG" 2>&1
 status=$?
 set -e
+# The full AFL log stays in the file. The run log prints it once, but
+# repeated calibration warnings are counted instead of copied. Errors,
+# crashes, hangs, and sanitizer lines are not matched by that pattern,
+# so they still print. fuzzer_stats is the short summary.
+awk '
+	/\[!\] WARNING: instability detected during calibration/ {
+		count++
+		if (count == 1) print
+		next
+	}
+	{ print }
+	END {
+		if (count > 1)
+			printf "suppressed %d repeated instability calibration warnings\n", count - 1
+	}
+' "$LOG"
+echo "afl-fuzz exit $status"
+for stats in "$OUT/afl"/*/fuzzer_stats "$OUT/afl"/fuzzer_stats; do
+	[ -f "$stats" ] || continue
+	echo "fuzzer_stats $stats"
+	cat "$stats"
+done
 
 mkdir -p "$OUT/crashes"
 # Prefix with the instance and the kind so a hang and a crash that share

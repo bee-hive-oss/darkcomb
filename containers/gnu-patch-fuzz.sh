@@ -7,7 +7,31 @@
 # tokens.
 #
 # Usage: gnu-patch-fuzz.sh OUT_DIR SEEDS_DIR MINUTES
+#
+# The checked-in corpus is containers/gnu-patch-seeds/: unified, context,
+# and ed diffs, plus matching originals under orig/. The repo is mounted
+# read-only at run time, so this script copies those files under OUT.
+# A caller directory that is missing, empty, or only an empty or one-line
+# fallback does not replace that corpus. Originals are staged in the work
+# directory so `patch -p0` can open them.
 set -eu
+
+# True for an empty file or one line that is not a diff header.
+one_line_fallback() {
+	file=$1
+	if [ ! -s "$file" ]; then
+		return 0
+	fi
+	newlines=$(tr -cd '\n' < "$file" | wc -c)
+	newlines=$(printf '%s' "$newlines" | tr -d ' ')
+	if [ "$newlines" -gt 1 ]; then
+		return 1
+	fi
+	if grep -q -e '^--- ' -e '^\*\*\* ' -e '^Index:' -e '^@@ ' -e '^[0-9][0-9]*[acd]' "$file"; then
+		return 1
+	fi
+	return 0
+}
 
 OUT=${1:?output directory}
 SEEDS=${2:?seeds directory}
@@ -66,13 +90,61 @@ if [ ! -x "$BINARY" ]; then
 fi
 
 mkdir -p "$OUT"
+OUT=$(CDPATH= cd -- "$OUT" && pwd)
+if [ -d "$SEEDS" ]; then
+	SEEDS=$(CDPATH= cd -- "$SEEDS" && pwd)
+fi
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+CORPUS=$SCRIPT_DIR/gnu-patch-seeds
+WORK=$OUT/work
+INPUTS=$OUT/afl-seeds
+rm -rf "$WORK" "$INPUTS"
+mkdir -p "$WORK" "$INPUTS"
+if [ ! -d "$CORPUS/orig" ]; then
+	echo "missing seed originals: $CORPUS/orig" >&2
+	exit 2
+fi
+cp -a "$CORPUS/orig/." "$WORK/"
+found=0
+for input in "$CORPUS"/*; do
+	[ -f "$input" ] || continue
+	cp -a "$input" "$INPUTS/"
+	found=$((found + 1))
+done
+if [ "$found" -lt 1 ]; then
+	echo "missing seed diffs: $CORPUS" >&2
+	exit 2
+fi
+# Keep a real caller corpus. Skip a lone empty or one-line fallback.
+if [ -d "$SEEDS" ] && [ "$SEEDS" != "$INPUTS" ] && [ "$SEEDS" != "$CORPUS" ]; then
+	real_n=0
+	for input in "$SEEDS"/*; do
+		[ -f "$input" ] || continue
+		if ! one_line_fallback "$input"; then
+			real_n=$((real_n + 1))
+		fi
+	done
+	if [ "$real_n" -gt 0 ]; then
+		for input in "$SEEDS"/*; do
+			[ -f "$input" ] || continue
+			base=$(basename "$input")
+			if [ -e "$INPUTS/$base" ]; then
+				base=caller-$base
+			fi
+			cp -a "$input" "$INPUTS/$base"
+		done
+	fi
+fi
+
 export AFL_SKIP_CPUFREQ=1
 export AFL_NO_AFFINITY=1
 export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:symbolize=0}"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
 LIMIT=$((MINUTES * 60))
+cd "$WORK"
 set +e
-afl-fuzz -i "$SEEDS" -o "$OUT/afl" -V "$LIMIT" -m none -- "$BINARY" -p0
+afl-fuzz -i "$INPUTS" -o "$OUT/afl" -V "$LIMIT" -m none -- "$BINARY" -p0
 status=$?
 set -e
 

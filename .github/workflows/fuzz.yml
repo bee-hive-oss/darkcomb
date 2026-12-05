@@ -6,19 +6,27 @@ name: Fuzz
 # Full mode: five shard jobs at once (one 4-core runner each; the script starts one AFL instance per core).
 # Each shard runs 4 pieces of PIECE_MINUTES (one value: the script's minutes argument, so AFL's -V limit),
 # each piece step has a 35 minute timeout, so there are 15 minutes of slack after AFL's limit.
-# After every piece, finished, failed or timed out (only a skipped piece is not saved), the shard saves:
-#   fuzz-state-<shard>    the live AFL output dir as a tar (crashes/ and hangs/ left out), so the next
-#                         piece or chunk resumes it (the script uses -i - and AFL_AUTORESUME)
-#   fuzz-summary-<shard>  piece-N.json, the script's small machine-readable summary of each piece
-#   fuzz-corpus-<shard>   the flat corpus (every queue input, named by content hash)
-#   fuzz-crashes-<run>-<attempt>-<shard>  crash and hang inputs
-# Each upload reuses its name with overwrite: true, so a shard's later upload replaces its earlier one in
-# this run; names differ per shard, so the five jobs never fight over one name.
-# Then the merge job unions the previous fuzz-corpus with the five shard corpora (grow-only: it refuses a
-# result smaller than any input), runs the script with FUZZ_MODE=cmin on that union, and saves the result
-# as fuzz-corpus, the name the next run looks up. That cmin of the saved copy is the one written exception
-# to grow-only; crash and hang inputs are never cmin'd. If any shard found new coverage in its last piece,
-# the merge job starts the next chunk (workflow_dispatch with the job's own token).
+#
+# Store (darkcomb #104): the private repo <this repo>-corpus (bee-hive-oss/darkcomb-corpus), written with
+# the fine-grained token in the DARKCOMB_CORPUS_TOKEN secret (contents read and write on that repo only).
+# This repo's own job permissions stay read-only. The token is only used by git on the runner, never inside
+# a fuzz container. Layout on its main: <tool>/corpus/ (the cmin'd corpus, files named by content hash),
+# <tool>/crashes/ (crash and hang inputs, grow-only, never cmin'd), shared/. <tool> is the declared script's
+# name without -fuzz.sh (gnu-patch).
+# After every piece, finished, failed or timed out (only a skipped piece is not saved), the shard force-
+# updates refs/fuzz/<run>/shard-<N> in the private repo with its corpus, crashes and AFL state tar
+# (crashes/ and hangs/ left out of the tar). Shards never touch main, so five jobs cannot conflict.
+# The merge job, the only writer of main, unions main's corpus with the shard corpora (grow-only: it refuses
+# a result smaller than any input), runs the script with FUZZ_MODE=cmin on that union, commits the cmin'd
+# corpus and the new crash files to main, keeps one single-commit state ref per shard at
+# refs/fuzz/state/shard-<N> (outside main's history, so main stays small), and deletes the run's refs.
+# That cmin of the saved copy is the one written exception to grow-only. The next run reads <tool>/corpus/
+# and its shard's state ref back from the private repo. Until the private corpus has files, a run also
+# seeds from the last public fuzz-corpus artifact (one-time fallback from before #104).
+# Without the secret nothing is saved anywhere: no corpus, crash or state artifact is ever public.
+# Public artifacts: fuzz-summary-<shard> only (piece-N.json, counts). Public logs print counts only.
+# If any shard found new coverage in its last piece, the merge job starts the next chunk
+# (workflow_dispatch with the job's own token).
 #
 # Targeted mode: one shard, one short piece, seeded by the repo's [github_fuzz] targeted command with the
 # changed paths. It saves only the summary. A push picks full when a changed path starts with one of
@@ -26,10 +34,7 @@ name: Fuzz
 # A push that only changes docs, results, tests or repo-index.toml starts nothing; workflow_dispatch can
 # always start either mode by hand.
 #
-# State lives in Actions artifacts only. Artifacts last 90 days and then vanish; the Actions cache can be
-# evicted earlier and is not a backup, so it is not used, and there is no third store.
-# The repo is public: logs print counts only, and crash inputs are only in the fuzz-crashes artifacts.
-# No write access to the repo contents and no secrets.
+# No Actions cache and no third store. No write access to this repo's contents.
 
 on:
   push:
@@ -73,6 +78,7 @@ jobs:
       touched: ${{ steps.pick.outputs.touched }}
       containerfile: ${{ steps.index.outputs.containerfile }}
       script: ${{ steps.index.outputs.script }}
+      tool: ${{ steps.index.outputs.tool }}
       targeted: ${{ steps.index.outputs.targeted }}
       corpus_run: ${{ steps.latest.outputs.run_id }}
     steps:
@@ -99,6 +105,10 @@ jobs:
               if not isinstance(val, str) or not path.fullmatch(val) or ".." in val.split("/"):
                   sys.exit(f"repo-index.toml [github_fuzz] {key} must be a plain relative path")
               print(f"{key}={val}")
+          tool = fz["script"].rsplit("/", 1)[-1].removesuffix(".sh").removesuffix("-fuzz")
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tool):
+              sys.exit("repo-index.toml [github_fuzz] script name gives no usable tool folder")
+          print(f"tool={tool}")
           full = fz.get("full_paths", [])
           if not isinstance(full, list) or not all(isinstance(p, str) and p and "\n" not in p for p in full):
               sys.exit("repo-index.toml [github_fuzz] full_paths must be a list of paths")
@@ -185,41 +195,62 @@ jobs:
       SHARD: ${{ matrix.shard }}
       FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
       FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ github.repository }}-corpus
+      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Download the latest corpus
-        if: needs.plan.outputs.corpus_run != ''
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
+
+      - name: Restore from the private corpus
+        id: private
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          repo="$RUNNER_TEMP/corpus-repo"
+          mkdir -p "$work/prev" "$work/state-in"
+          mv "$GITHUB_WORKSPACE/_corpus" "$repo"
+          if [ -d "$repo/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/$FUZZ_TOOL/corpus/." "$work/prev/"
+          fi
+          n=$(find "$work/prev" -type f | wc -l)
+          echo "corpus_files=$n" >> "$GITHUB_OUTPUT"
+          echo "corpus files from the private repo: $n"
+          if [ "$MODE" = full ]; then
+            b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+            echo "::add-mask::$b64"
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+            if git -C "$repo" fetch -q --depth=1 origin "refs/fuzz/state/shard-$SHARD" 2>/dev/null; then
+              git -C "$repo" show FETCH_HEAD:state.tar.gz > "$work/state-in/state.tar.gz"
+              echo "saved state for shard $SHARD: restored"
+            else
+              echo "saved state for shard $SHARD: none"
+            fi
+          fi
+
+      - name: Download the last public corpus (one-time fallback)
+        if: needs.plan.outputs.corpus_run != '' && (steps.private.outputs.corpus_files == '' || steps.private.outputs.corpus_files == '0')
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fuzz-corpus
           path: ${{ runner.temp }}/fuzz/prev
           run-id: ${{ needs.plan.outputs.corpus_run }}
-          github-token: ${{ github.token }}
-
-      - name: Find this shard's saved state
-        id: state
-        if: env.MODE == 'full'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-state-$SHARD&per_page=50" \
-            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          echo "latest state run for shard $SHARD: ${run_id:-none}"
-
-      - name: Download this shard's saved state
-        if: steps.state.outputs.run_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fuzz-state-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/state-in
-          run-id: ${{ steps.state.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Build the fuzz image
@@ -305,6 +336,28 @@ jobs:
             echo "- crash and hang files: $(find "$work/crashes" -type f | wc -l)"
           } >> "$GITHUB_STEP_SUMMARY"
           PACK
+          cat > "$RUNNER_TEMP/fuzz-save.sh" <<'SAVE'
+          set -euo pipefail
+          piece=$1
+          work="$RUNNER_TEMP/fuzz"
+          push="$work/push-repo"
+          url=$(git -C "$RUNNER_TEMP/corpus-repo" remote get-url origin)
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          [ -d "$push/.git" ] || git init -q "$push"
+          rm -rf "$push/corpus" "$push/crashes" "$push/state"
+          mkdir -p "$push/corpus" "$push/crashes" "$push/state"
+          cp -a "$work/seeds/." "$push/corpus/"
+          cp -a "$work/crashes/." "$push/crashes/"
+          if [ -f "$work/pack/state/state.tar.gz" ]; then cp "$work/pack/state/state.tar.gz" "$push/state/"; fi
+          git -C "$push" add -A
+          git -C "$push" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+            commit -q --allow-empty -m "run $GITHUB_RUN_ID shard $SHARD piece $piece"
+          git -C "$push" push -q --force "$url" "HEAD:refs/fuzz/$GITHUB_RUN_ID/shard-$SHARD"
+          echo "piece $piece: saved $(find "$push/corpus" -type f | wc -l) corpus files and $(find "$push/crashes" -type f | wc -l) crash and hang files to the private repo"
+          SAVE
 
       - name: Fuzz piece 1
         id: piece1
@@ -326,38 +379,12 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      - name: Upload the state after piece 1
-        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full'
+      - name: Save piece 1 to the private repo
+        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-state-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/pack/state
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload the corpus after piece 1
-        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-corpus-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/seeds
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload crashes and hangs after piece 1
-        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/crashes
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 1
 
       - name: Fuzz piece 2
         id: piece2
@@ -380,38 +407,12 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      - name: Upload the state after piece 2
-        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full'
+      - name: Save piece 2 to the private repo
+        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-state-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/pack/state
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload the corpus after piece 2
-        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-corpus-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/seeds
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload crashes and hangs after piece 2
-        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/crashes
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 2
 
       - name: Fuzz piece 3
         id: piece3
@@ -434,38 +435,12 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      - name: Upload the state after piece 3
-        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full'
+      - name: Save piece 3 to the private repo
+        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-state-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/pack/state
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload the corpus after piece 3
-        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-corpus-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/seeds
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload crashes and hangs after piece 3
-        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/crashes
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 3
 
       - name: Fuzz piece 4
         id: piece4
@@ -488,38 +463,12 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      - name: Upload the state after piece 4
-        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full'
+      - name: Save piece 4 to the private repo
+        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-state-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/pack/state
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload the corpus after piece 4
-        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-corpus-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/seeds
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
-
-      - name: Upload crashes and hangs after piece 4
-        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/fuzz/crashes
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 4
 
   merge:
     needs: [plan, fuzz]
@@ -533,28 +482,59 @@ jobs:
       PIECES: ${{ needs.plan.outputs.pieces }}
       FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
       FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ github.repository }}-corpus
+      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Download the previous corpus
-        if: needs.plan.outputs.corpus_run != ''
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: fuzz-corpus
-          path: ${{ runner.temp }}/fuzz/prev
-          run-id: ${{ needs.plan.outputs.corpus_run }}
-          github-token: ${{ github.token }}
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
 
-      - name: Download the shard corpora
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: fuzz-corpus-*
-          path: ${{ runner.temp }}/fuzz/shards
+      - name: Fetch the shard saves
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          repo="$RUNNER_TEMP/corpus-repo"
+          mkdir -p "$work/prev" "$work/shards" "$work/shard-crashes" "$work/states"
+          mv "$GITHUB_WORKSPACE/_corpus" "$repo"
+          if [ -d "$repo/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/$FUZZ_TOOL/corpus/." "$work/prev/"
+          fi
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          git -C "$repo" fetch -q origin "+refs/fuzz/$GITHUB_RUN_ID/*:refs/runs/*" || echo "no shard saves found"
+          saves=0
+          for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/runs/); do
+            name=${ref#refs/runs/}
+            case $name in shard-[0-9]*) ;; *) continue ;; esac
+            mkdir -p "$work/shards/$name" "$work/shard-crashes/$name"
+            if git -C "$repo" cat-file -e "$ref:corpus" 2>/dev/null; then
+              git -C "$repo" archive "$ref" corpus | tar -x -C "$work/shards/$name" --strip-components=1
+            fi
+            if git -C "$repo" cat-file -e "$ref:crashes" 2>/dev/null; then
+              git -C "$repo" archive "$ref" crashes | tar -x -C "$work/shard-crashes/$name" --strip-components=1
+            fi
+            if git -C "$repo" cat-file -e "$ref:state/state.tar.gz" 2>/dev/null; then
+              git -C "$repo" show "$ref:state/state.tar.gz" > "$work/states/$name.tar.gz"
+            fi
+            saves=$((saves + 1))
+          done
+          echo "shard saves: $saves; private corpus files before: $(find "$work/prev" -type f | wc -l)"
 
       - name: Download the piece summaries
         continue-on-error: true
@@ -564,6 +544,7 @@ jobs:
           path: ${{ runner.temp }}/fuzz/summaries
 
       - name: Union the corpora
+        if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -588,11 +569,13 @@ jobs:
           echo "merged corpus files: $total"
 
       - name: Build the fuzz image
+        if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
           docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
 
       - name: Shrink the saved copy with cmin
+        if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -607,14 +590,52 @@ jobs:
           fi
           echo "saved corpus files: $(find "$work/save" -type f | wc -l) of $(find "$work/merged" -type f | wc -l)"
 
-      - name: Upload the merged corpus
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-corpus
-          path: ${{ runner.temp }}/fuzz/save
-          if-no-files-found: ignore
-          retention-days: 90
-          overwrite: true
+      - name: Publish to the private repo
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          repo="$RUNNER_TEMP/corpus-repo"
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          dest="$repo/$FUZZ_TOOL"
+          mkdir -p "$dest/corpus" "$dest/crashes" "$repo/shared"
+          [ -e "$repo/shared/.gitkeep" ] || : > "$repo/shared/.gitkeep"
+          # The cmin'd union replaces the corpus (the written exception). Crash files only grow.
+          find "$dest/corpus" -type f -delete
+          cp -a "$work/save/." "$dest/corpus/"
+          while IFS= read -r -d '' f; do
+            h=$(sha256sum "$f" | cut -c1-40)
+            [ -e "$dest/crashes/$h" ] || cp "$f" "$dest/crashes/$h"
+          done < <(find "$work/shard-crashes" -type f -print0)
+          git -C "$repo" add -A
+          corpus_n=$(find "$dest/corpus" -type f | wc -l)
+          crash_n=$(find "$dest/crashes" -type f | wc -l)
+          if git -C "$repo" diff --cached --quiet; then
+            echo "private main unchanged"
+          else
+            git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit -q -m "fuzz run $GITHUB_RUN_ID: $corpus_n corpus files, $crash_n crash and hang files"
+            git -C "$repo" push -q origin HEAD:refs/heads/main
+            echo "private main: $corpus_n corpus files, $crash_n crash and hang files"
+          fi
+          for tar in "$work/states"/shard-*.tar.gz; do
+            [ -f "$tar" ] || continue
+            name=$(basename "$tar" .tar.gz)
+            blob=$(git -C "$repo" hash-object -w "$tar")
+            tree=$(printf '100644 blob %s\tstate.tar.gz\n' "$blob" | git -C "$repo" mktree)
+            commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit-tree "$tree" -m "state $name run $GITHUB_RUN_ID")
+            git -C "$repo" push -q --force origin "$commit:refs/fuzz/state/$name"
+          done
+          for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/runs/); do
+            git -C "$repo" push -q origin --delete "refs/fuzz/$GITHUB_RUN_ID/${ref#refs/runs/}" || true
+          done
+          echo "state refs: $(find "$work/states" -name 'shard-*.tar.gz' | wc -l)"
 
       - name: Decide the next chunk
         id: next

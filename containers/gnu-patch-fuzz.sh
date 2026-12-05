@@ -17,6 +17,15 @@
 # fallback does not replace that corpus. Originals are staged in the work
 # directory so `patch -p0` can open them.
 #
+# Every exec runs `patch --dry-run -p0` (#103). A real apply edits the files
+# in the work directory, and all instances share that directory. The next
+# exec of the same input then sees a patched file ("Reversed (or previously
+# applied) patch detected", a .rej file) and takes another path, which AFL
+# reports as "instability detected during calibration". --dry-run leaves the
+# files alone, so one input gives one path. The trade-off: the code that
+# writes the patched file, backups and rejects is not fuzzed. The diff
+# harness replays crashes without --dry-run. See results/patch/afl-stability.md.
+#
 # After the chunk, the queue is unioned with the corpus the run started
 # from and written to OUT/corpus. A result that drops a starting file is
 # refused. The helper is darkcomb.corpus.grow. The fuzz image has no
@@ -468,7 +477,7 @@ fi
 cd "$WORK"
 # One -M main on the sanitizer binary. One -S secondary per remaining core
 # on the plain binary. nproc 1 starts only the main. Every instance shares
-# -o "$OUT/afl" and still passes -p0 and -m none.
+# -o "$OUT/afl" and still passes --dry-run, -p0 and -m none.
 echo "afl main plus $secondaries secondaries"
 main_pid=""
 sec_pids=""
@@ -482,7 +491,7 @@ stop_afl() {
 trap stop_afl INT TERM
 set +e
 afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -M main -V "$LIMIT" -m none \
-	-- "$BINARY" -p0 >"$OUT/afl-fuzz.log" 2>&1 &
+	-- "$BINARY" --dry-run -p0 >"$OUT/afl-fuzz.log" 2>&1 &
 main_pid=$!
 # Give the main instance a moment to create the shared sync dir. A missing
 # directory does not abort the run; the secondaries still start.
@@ -497,7 +506,7 @@ i=1
 while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
 	env -u AFL_USE_ASAN -u AFL_USE_UBSAN \
 		afl-fuzz -i "$(afl_in "$OUT" "secondary$i" "$INPUTS")" -o "$OUT/afl" -S "secondary$i" \
-		-V "$LIMIT" -m none -- "$PLAIN_BINARY" -p0 \
+		-V "$LIMIT" -m none -- "$PLAIN_BINARY" --dry-run -p0 \
 		>"$OUT/afl-fuzz-secondary$i.log" 2>&1 &
 	sec_pids="$sec_pids $!"
 	i=$((i + 1))

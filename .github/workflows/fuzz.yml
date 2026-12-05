@@ -3,10 +3,13 @@ name: Fuzz
 # One shared workflow for every repo whose repo-index.toml has [github_fuzz] enabled = true.
 # It builds the repo's own fuzz image and runs the declared fuzz script inside it, with no network,
 # in 1-hour pieces: 4 pieces per job (a 4-hour chunk, under GitHub's 6-hour job cap).
-# The corpus and any crashes are uploaded as artifacts (90 days). The next chunk downloads the
-# latest corpus artifact. A finished chunk starts the next one itself (workflow_dispatch with the
-# job's own token) until a whole hour finds no new coverage. The next push to main starts it again.
-# No write access to the repo contents and no secrets.
+# Each piece is its own step, and the corpus and any crashes are uploaded as artifacts (90 days) right
+# after that piece finishes, so a cancelled or timed-out job keeps everything up to its last finished piece.
+# Every upload reuses the same artifact name and sets overwrite: true, so each one replaces the run's
+# earlier upload (upload-artifact allows one artifact per name per run). Other runs' artifacts are not touched.
+# The next chunk downloads the latest corpus artifact. A finished chunk starts the next one itself
+# (workflow_dispatch with the job's own token) until a whole hour finds no new coverage. The next push to
+# main starts it again. No write access to the repo contents and no secrets.
 
 on:
   push:
@@ -76,9 +79,7 @@ jobs:
           set -euo pipefail
           docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
 
-      - name: Fuzz in 1-hour pieces
-        id: fuzz
-        timeout-minutes: 255
+      - name: Prepare the seeds and the piece script
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -91,67 +92,152 @@ jobs:
             : > "$seeds/empty"
             printf -- '--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y\n' > "$seeds/minimal-diff"
           fi
+          cat > "$RUNNER_TEMP/fuzz-piece.sh" <<'PIECE'
+          set -euo pipefail
+          piece=$1
+          work="$RUNNER_TEMP/fuzz"
+          seeds="$work/seeds"
+          out="$work/piece-$piece"
+          mkdir -p "$out"
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 -e AFL_NO_UI=1 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$seeds:/seeds:ro" -v "$out:/out" \
+            fuzz-image sh "/repo/$FUZZ_SCRIPT" /out /seeds 60 || echo "piece $piece: fuzz script exit $?"
+          new_cov=$(find "$out" -path '*/queue/*' -type f -name '*+cov*' | wc -l)
+          while IFS= read -r -d '' f; do
+            h=$(sha256sum "$f" | cut -c1-40)
+            [ -e "$seeds/$h" ] || cp "$f" "$seeds/$h"
+          done < <(find "$out" -path '*/queue/id:*' -type f -print0)
+          while IFS= read -r -d '' f; do
+            h=$(sha256sum "$f" | cut -c1-40)
+            [ -e "$work/crashes/$h" ] || cp "$f" "$work/crashes/$h"
+          done < <(find "$out/crashes" -type f -print0 2>/dev/null)
+          echo "piece $piece: $new_cov new coverage inputs"
           keep_going=false
-          pieces=0
-          for piece in 1 2 3 4; do
-            out="$work/piece-$piece"
-            mkdir -p "$out"
-            docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
-              -e AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 -e AFL_NO_UI=1 \
-              -v "$GITHUB_WORKSPACE:/repo:ro" -v "$seeds:/seeds:ro" -v "$out:/out" \
-              fuzz-image sh "/repo/$FUZZ_SCRIPT" /out /seeds 60 || echo "piece $piece: fuzz script exit $?"
-            pieces=$piece
-            new_cov=$(find "$out" -path '*/queue/*' -type f -name '*+cov*' | wc -l)
-            while IFS= read -r -d '' f; do
-              h=$(sha256sum "$f" | cut -c1-40)
-              [ -e "$seeds/$h" ] || cp "$f" "$seeds/$h"
-            done < <(find "$out" -path '*/queue/id:*' -type f -print0)
-            while IFS= read -r -d '' f; do
-              h=$(sha256sum "$f" | cut -c1-40)
-              [ -e "$work/crashes/$h" ] || cp "$f" "$work/crashes/$h"
-            done < <(find "$out/crashes" -type f -print0 2>/dev/null)
-            echo "piece $piece: $new_cov new coverage inputs"
-            if [ "$new_cov" -gt 0 ]; then
-              keep_going=true
-            else
-              keep_going=false
-              break
-            fi
-          done
-          total=$(find "$seeds" -type f | wc -l)
-          crashes=$(find "$work/crashes" -type f | wc -l)
+          if [ "$new_cov" -gt 0 ]; then keep_going=true; fi
+          echo "keep_going=$keep_going" >> "$GITHUB_OUTPUT"
           {
-            echo "keep_going=$keep_going"
-            echo "pieces=$pieces"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "### Fuzz chunk"
-            echo "- pieces run: $pieces"
-            echo "- corpus files: $total"
-            echo "- crash and hang files: $crashes"
-            echo "- next chunk: $keep_going"
+            echo "### Fuzz piece $piece"
+            echo "- new coverage inputs: $new_cov"
+            echo "- corpus files: $(find "$seeds" -type f | wc -l)"
+            echo "- crash and hang files: $(find "$work/crashes" -type f | wc -l)"
+            echo "- next piece or chunk: $keep_going"
           } >> "$GITHUB_STEP_SUMMARY"
+          PIECE
 
-      - name: Upload the corpus
-        if: always()
+      - name: Fuzz piece 1 (1 hour)
+        id: piece1
+        timeout-minutes: 75
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 1
+
+      - name: Upload the corpus after piece 1
+        if: steps.piece1.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-corpus
           path: ${{ runner.temp }}/fuzz/seeds
           if-no-files-found: ignore
           retention-days: 90
+          overwrite: true
 
-      - name: Upload crashes and hangs
-        if: always()
+      - name: Upload crashes and hangs after piece 1
+        if: steps.piece1.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fuzz/crashes
           if-no-files-found: ignore
           retention-days: 90
+          overwrite: true
+
+      - name: Fuzz piece 2 (1 hour)
+        id: piece2
+        if: steps.piece1.outputs.keep_going == 'true'
+        timeout-minutes: 75
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 2
+
+      - name: Upload the corpus after piece 2
+        if: steps.piece2.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus
+          path: ${{ runner.temp }}/fuzz/seeds
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload crashes and hangs after piece 2
+        if: steps.piece2.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fuzz/crashes
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Fuzz piece 3 (1 hour)
+        id: piece3
+        if: steps.piece2.outputs.keep_going == 'true'
+        timeout-minutes: 75
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 3
+
+      - name: Upload the corpus after piece 3
+        if: steps.piece3.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus
+          path: ${{ runner.temp }}/fuzz/seeds
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload crashes and hangs after piece 3
+        if: steps.piece3.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fuzz/crashes
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Fuzz piece 4 (1 hour)
+        id: piece4
+        if: steps.piece3.outputs.keep_going == 'true'
+        timeout-minutes: 75
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 4
+
+      - name: Upload the corpus after piece 4
+        if: steps.piece4.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus
+          path: ${{ runner.temp }}/fuzz/seeds
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload crashes and hangs after piece 4
+        if: steps.piece4.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fuzz/crashes
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
 
       - name: Start the next chunk
-        if: success() && steps.fuzz.outputs.keep_going == 'true'
+        if: success() && steps.piece4.outputs.keep_going == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.repository.default_branch }}

@@ -1,20 +1,51 @@
 name: Fuzz
 
 # One shared workflow for every repo whose repo-index.toml has [github_fuzz] enabled = true.
-# It builds the repo's own fuzz image and runs the declared fuzz script inside it, with no network,
-# in 1-hour pieces: 4 pieces per job (a 4-hour chunk, under GitHub's 6-hour job cap).
-# Each piece is its own step, and the corpus and any crashes are uploaded as artifacts (90 days) right
-# after that piece finishes, so a cancelled or timed-out job keeps everything up to its last finished piece.
-# Every upload reuses the same artifact name and sets overwrite: true, so each one replaces the run's
-# earlier upload (upload-artifact allows one artifact per name per run). Other runs' artifacts are not touched.
-# The next chunk downloads the latest corpus artifact. A finished chunk starts the next one itself
-# (workflow_dispatch with the job's own token) until a whole hour finds no new coverage. The next push to
-# main starts it again. No write access to the repo contents and no secrets.
+# It builds the repo's own fuzz image and runs the declared fuzz script inside it, with no network.
+#
+# Full mode: five shard jobs at once (one 4-core runner each; the script starts one AFL instance per core).
+# Each shard runs 4 pieces of PIECE_MINUTES (one value: the script's minutes argument, so AFL's -V limit),
+# each piece step has a 35 minute timeout, so there are 15 minutes of slack after AFL's limit.
+# After every piece, finished, failed or timed out (only a skipped piece is not saved), the shard saves:
+#   fuzz-state-<shard>    the live AFL output dir as a tar (crashes/ and hangs/ left out), so the next
+#                         piece or chunk resumes it (the script uses -i - and AFL_AUTORESUME)
+#   fuzz-summary-<shard>  piece-N.json, the script's small machine-readable summary of each piece
+#   fuzz-corpus-<shard>   the flat corpus (every queue input, named by content hash)
+#   fuzz-crashes-<run>-<attempt>-<shard>  crash and hang inputs
+# Each upload reuses its name with overwrite: true, so a shard's later upload replaces its earlier one in
+# this run; names differ per shard, so the five jobs never fight over one name.
+# Then the merge job unions the previous fuzz-corpus with the five shard corpora (grow-only: it refuses a
+# result smaller than any input), runs the script with FUZZ_MODE=cmin on that union, and saves the result
+# as fuzz-corpus, the name the next run looks up. That cmin of the saved copy is the one written exception
+# to grow-only; crash and hang inputs are never cmin'd. If any shard found new coverage in its last piece,
+# the merge job starts the next chunk (workflow_dispatch with the job's own token).
+#
+# Targeted mode: one shard, one short piece, seeded by the repo's [github_fuzz] targeted command with the
+# changed paths. It saves only the summary. A push picks full when a changed path starts with one of
+# [github_fuzz] full_paths, and targeted otherwise (full when the repo declares neither key).
+# A push that only changes docs, results, tests or repo-index.toml starts nothing; workflow_dispatch can
+# always start either mode by hand.
+#
+# State lives in Actions artifacts only. Artifacts last 90 days and then vanish; the Actions cache can be
+# evicted earlier and is not a backup, so it is not used, and there is no third store.
+# The repo is public: logs print counts only, and crash inputs are only in the fuzz-crashes artifacts.
+# No write access to the repo contents and no secrets.
 
 on:
   push:
     branches: ["main"]
+    paths-ignore: ["**.md", "docs/**", "results/**", "tests/**", "repo-index.toml", "LICENSE", "SCOREBOARD.md"]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "full (5 shards, chained) or targeted (1 short piece)"
+        type: choice
+        options: ["full", "targeted"]
+        default: "full"
+      touched:
+        description: "targeted only: changed paths, separated by spaces"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -23,24 +54,40 @@ concurrency:
   group: fuzz-chain
   cancel-in-progress: false
 
+env:
+  PIECE_MINUTES: "20"
+  TARGETED_MINUTES: "10"
+
 jobs:
-  fuzz:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 10
     permissions:
       contents: read
-      actions: write
+      actions: read
+    outputs:
+      mode: ${{ steps.pick.outputs.mode }}
+      shards: ${{ steps.pick.outputs.shards }}
+      pieces: ${{ steps.pick.outputs.pieces }}
+      minutes: ${{ steps.pick.outputs.minutes }}
+      touched: ${{ steps.pick.outputs.touched }}
+      containerfile: ${{ steps.index.outputs.containerfile }}
+      script: ${{ steps.index.outputs.script }}
+      targeted: ${{ steps.index.outputs.targeted }}
+      corpus_run: ${{ steps.latest.outputs.run_id }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Read repo-index.toml
+        id: index
         run: |
           set -euo pipefail
-          python3 - <<'PY' >> "$GITHUB_ENV"
-          import re, sys, tomllib
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re, sys, tomllib
           with open("repo-index.toml", "rb") as f:
               idx = tomllib.load(f)
           fz = idx.get("github_fuzz")
@@ -51,7 +98,62 @@ jobs:
               val = fz.get(key)
               if not isinstance(val, str) or not path.fullmatch(val) or ".." in val.split("/"):
                   sys.exit(f"repo-index.toml [github_fuzz] {key} must be a plain relative path")
-              print(f"FUZZ_{key.upper()}={val}")
+              print(f"{key}={val}")
+          full = fz.get("full_paths", [])
+          if not isinstance(full, list) or not all(isinstance(p, str) and p and "\n" not in p for p in full):
+              sys.exit("repo-index.toml [github_fuzz] full_paths must be a list of paths")
+          targeted = fz.get("targeted", "")
+          if not isinstance(targeted, str) or "\n" in targeted:
+              sys.exit("repo-index.toml [github_fuzz] targeted must be one line")
+          print(f"full_paths={json.dumps(full)}")
+          print(f"targeted={targeted}")
+          PY
+
+      - name: Pick full or targeted
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TOUCHED: ${{ inputs.touched }}
+          BEFORE: ${{ github.event.before }}
+          FULL_PATHS: ${{ steps.index.outputs.full_paths }}
+          TARGETED: ${{ steps.index.outputs.targeted }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, subprocess, sys
+          full_paths = json.loads(os.environ["FULL_PATHS"])
+          targeted_cmd = os.environ["TARGETED"]
+          if os.environ["EVENT"] == "workflow_dispatch":
+              mode = os.environ.get("INPUT_MODE") or "full"
+              touched = os.environ.get("INPUT_TOUCHED", "").split()
+          else:
+              before = os.environ.get("BEFORE", "")
+              if not before or set(before) == {"0"}:
+                  before = "HEAD~1"
+              try:
+                  out = subprocess.run(["git", "diff", "--name-only", before, "HEAD"], check=True,
+                                       capture_output=True, text=True).stdout
+                  touched = [p for p in out.splitlines() if p]
+              except subprocess.CalledProcessError:
+                  touched = None
+              if touched is None or not full_paths or not targeted_cmd:
+                  mode = "full"
+              elif any(p.startswith(tuple(full_paths)) for p in touched):
+                  mode = "full"
+              else:
+                  mode = "targeted"
+          if mode not in ("full", "targeted"):
+              sys.exit(f"unknown mode {mode!r}")
+          if mode == "targeted" and not targeted_cmd:
+              sys.exit("targeted mode needs [github_fuzz] targeted in repo-index.toml")
+          full = mode == "full"
+          print(f"mode={mode}")
+          print(f"shards={json.dumps([1, 2, 3, 4, 5] if full else [1])}")
+          print(f"pieces={4 if full else 1}")
+          print(f"minutes={os.environ['PIECE_MINUTES'] if full else os.environ['TARGETED_MINUTES']}")
+          print(f"touched={json.dumps(touched or [])}")
+          print(f"mode {mode}; {len(touched or [])} changed paths", file=sys.stderr)
           PY
 
       - name: Find the latest corpus artifact
@@ -65,13 +167,59 @@ jobs:
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
           echo "latest corpus run: ${run_id:-none}"
 
+  fuzz:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      MODE: ${{ needs.plan.outputs.mode }}
+      PIECES: ${{ needs.plan.outputs.pieces }}
+      MINUTES: ${{ needs.plan.outputs.minutes }}
+      SHARD: ${{ matrix.shard }}
+      FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
+      FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download the latest corpus
-        if: steps.latest.outputs.run_id != ''
+        if: needs.plan.outputs.corpus_run != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fuzz-corpus
           path: ${{ runner.temp }}/fuzz/prev
-          run-id: ${{ steps.latest.outputs.run_id }}
+          run-id: ${{ needs.plan.outputs.corpus_run }}
+          github-token: ${{ github.token }}
+
+      - name: Find this shard's saved state
+        id: state
+        if: env.MODE == 'full'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-state-$SHARD&per_page=50" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "latest state run for shard $SHARD: ${run_id:-none}"
+
+      - name: Download this shard's saved state
+        if: steps.state.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-state-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/state-in
+          run-id: ${{ steps.state.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Build the fuzz image
@@ -80,164 +228,415 @@ jobs:
           docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
 
       - name: Prepare the seeds and the piece script
+        id: prep
+        env:
+          TOUCHED: ${{ needs.plan.outputs.touched }}
+          FUZZ_TARGETED: ${{ needs.plan.outputs.targeted }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
           seeds="$work/seeds"
-          mkdir -p "$seeds" "$work/crashes"
+          mkdir -p "$seeds" "$work/crashes" "$work/out" "$work/pack/state" "$work/pack/summaries"
           if [ -d "$work/prev" ]; then
             find "$work/prev" -type f -exec cp -n -t "$seeds" {} +
+          fi
+          if [ -f "$work/state-in/state.tar.gz" ]; then
+            tar -xzf "$work/state-in/state.tar.gz" -C "$work/out"
+            echo "restored saved AFL state for shard $SHARD"
+          fi
+          if [ "$MODE" = targeted ]; then
+            printf '%s' "$TOUCHED" | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)))' > "$work/touched.txt"
+            cmd=${FUZZ_TARGETED//\{touched\}/$work/touched.txt}
+            cmd=${cmd//\{seeds\}/$seeds}
+            bash -c "$cmd"
           fi
           if [ -z "$(find "$seeds" -type f -print -quit)" ]; then
             : > "$seeds/empty"
             printf -- '--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y\n' > "$seeds/minimal-diff"
           fi
+          echo "seed files: $(find "$seeds" -type f | wc -l)"
           cat > "$RUNNER_TEMP/fuzz-piece.sh" <<'PIECE'
           set -euo pipefail
           piece=$1
           work="$RUNNER_TEMP/fuzz"
-          seeds="$work/seeds"
-          out="$work/piece-$piece"
-          mkdir -p "$out"
-          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+          name="fuzz-piece-$piece"
+          rm -f "$work/out/piece-summary.json"
+          trap 'docker stop -t 20 "$name" >/dev/null 2>&1 || true' TERM INT
+          docker run --rm --name "$name" --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -e AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 -e AFL_NO_UI=1 \
-            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$seeds:/seeds:ro" -v "$out:/out" \
-            fuzz-image sh "/repo/$FUZZ_SCRIPT" /out /seeds 60 || echo "piece $piece: fuzz script exit $?"
-          new_cov=$(find "$out" -path '*/queue/*' -type f -name '*+cov*' | wc -l)
-          while IFS= read -r -d '' f; do
-            h=$(sha256sum "$f" | cut -c1-40)
-            [ -e "$seeds/$h" ] || cp "$f" "$seeds/$h"
-          done < <(find "$out" -path '*/queue/id:*' -type f -print0)
-          while IFS= read -r -d '' f; do
-            h=$(sha256sum "$f" | cut -c1-40)
-            [ -e "$work/crashes/$h" ] || cp "$f" "$work/crashes/$h"
-          done < <(find "$out/crashes" -type f -print0 2>/dev/null)
-          echo "piece $piece: $new_cov new coverage inputs"
-          keep_going=false
-          if [ "$new_cov" -gt 0 ]; then keep_going=true; fi
-          echo "keep_going=$keep_going" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Fuzz piece $piece"
-            echo "- new coverage inputs: $new_cov"
-            echo "- corpus files: $(find "$seeds" -type f | wc -l)"
-            echo "- crash and hang files: $(find "$work/crashes" -type f | wc -l)"
-            echo "- next piece or chunk: $keep_going"
-          } >> "$GITHUB_STEP_SUMMARY"
+            -e FUZZ_PIECE="$piece" -e FUZZ_SHARD="$SHARD" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work/seeds:/seeds:ro" -v "$work/out:/out" \
+            fuzz-image sh "/repo/$FUZZ_SCRIPT" /out /seeds "$MINUTES" &
+          pid=$!
+          code=0
+          wait "$pid" || code=$?
+          while kill -0 "$pid" 2>/dev/null; do wait "$pid" || code=$?; done
+          echo "piece $piece: fuzz script exit $code"
           PIECE
+          cat > "$RUNNER_TEMP/fuzz-pack.sh" <<'PACK'
+          set -euo pipefail
+          piece=$1
+          work="$RUNNER_TEMP/fuzz"
+          out="$work/out"
+          docker stop -t 20 "fuzz-piece-$piece" >/dev/null 2>&1 || true
+          if [ -d "$out/afl" ]; then
+            while IFS= read -r -d '' f; do
+              h=$(sha256sum "$f" | cut -c1-40)
+              [ -e "$work/seeds/$h" ] || cp "$f" "$work/seeds/$h"
+            done < <(find "$out/afl" -path '*/queue/id:*' -type f -print0)
+            while IFS= read -r -d '' f; do
+              h=$(sha256sum "$f" | cut -c1-40)
+              [ -e "$work/crashes/$h" ] || cp "$f" "$work/crashes/$h"
+            done < <(find "$out/afl" \( -path '*/crashes/id:*' -o -path '*/hangs/id:*' \) -type f -print0)
+            code=0
+            tar --exclude='afl/*/crashes' --exclude='afl/*/hangs' -czf "$work/pack/state/state.tar.gz" -C "$out" afl || code=$?
+            [ "$code" -le 1 ]
+          fi
+          new_cov=0
+          if [ -f "$out/piece-summary.json" ]; then
+            cp "$out/piece-summary.json" "$work/pack/summaries/piece-$piece.json"
+            new_cov=$(jq -r '.new_coverage_inputs' "$out/piece-summary.json")
+          fi
+          echo "piece $piece: $new_cov new coverage inputs"
+          {
+            echo "### Fuzz shard $SHARD piece $piece"
+            echo "- new coverage inputs: $new_cov"
+            echo "- corpus files: $(find "$work/seeds" -type f | wc -l)"
+            echo "- crash and hang files: $(find "$work/crashes" -type f | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          PACK
 
-      - name: Fuzz piece 1 (1 hour)
+      - name: Fuzz piece 1
         id: piece1
-        timeout-minutes: 75
+        timeout-minutes: 35
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 1
 
-      - name: Upload the corpus after piece 1
-        if: steps.piece1.outcome == 'success'
+      - name: Pack piece 1
+        if: always() && steps.piece1.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 1
+
+      - name: Upload the summary after piece 1
+        if: always() && steps.piece1.outcome != 'skipped'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-corpus
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the state after piece 1
+        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-state-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/state
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the corpus after piece 1
+        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/seeds
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
       - name: Upload crashes and hangs after piece 1
-        if: steps.piece1.outcome == 'success'
+        if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/crashes
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
-      - name: Fuzz piece 2 (1 hour)
+      - name: Fuzz piece 2
         id: piece2
-        if: steps.piece1.outputs.keep_going == 'true'
-        timeout-minutes: 75
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 2 }}
+        timeout-minutes: 35
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 2
 
-      - name: Upload the corpus after piece 2
-        if: steps.piece2.outcome == 'success'
+      - name: Pack piece 2
+        if: always() && steps.piece2.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 2
+
+      - name: Upload the summary after piece 2
+        if: always() && steps.piece2.outcome != 'skipped'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-corpus
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the state after piece 2
+        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-state-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/state
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the corpus after piece 2
+        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/seeds
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
       - name: Upload crashes and hangs after piece 2
-        if: steps.piece2.outcome == 'success'
+        if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/crashes
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
-      - name: Fuzz piece 3 (1 hour)
+      - name: Fuzz piece 3
         id: piece3
-        if: steps.piece2.outputs.keep_going == 'true'
-        timeout-minutes: 75
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 3 }}
+        timeout-minutes: 35
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 3
 
-      - name: Upload the corpus after piece 3
-        if: steps.piece3.outcome == 'success'
+      - name: Pack piece 3
+        if: always() && steps.piece3.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 3
+
+      - name: Upload the summary after piece 3
+        if: always() && steps.piece3.outcome != 'skipped'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-corpus
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the state after piece 3
+        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-state-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/state
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the corpus after piece 3
+        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/seeds
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
       - name: Upload crashes and hangs after piece 3
-        if: steps.piece3.outcome == 'success'
+        if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/crashes
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
-      - name: Fuzz piece 4 (1 hour)
+      - name: Fuzz piece 4
         id: piece4
-        if: steps.piece3.outputs.keep_going == 'true'
-        timeout-minutes: 75
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 4 }}
+        timeout-minutes: 35
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 4
 
-      - name: Upload the corpus after piece 4
-        if: steps.piece4.outcome == 'success'
+      - name: Pack piece 4
+        if: always() && steps.piece4.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 4
+
+      - name: Upload the summary after piece 4
+        if: always() && steps.piece4.outcome != 'skipped'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-corpus
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the state after piece 4
+        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-state-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/state
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Upload the corpus after piece 4
+        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/seeds
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
       - name: Upload crashes and hangs after piece 4
-        if: steps.piece4.outcome == 'success'
+        if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-crashes-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz/crashes
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
 
+  merge:
+    needs: [plan, fuzz]
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.mode == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+    env:
+      PIECES: ${{ needs.plan.outputs.pieces }}
+      FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
+      FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the previous corpus
+        if: needs.plan.outputs.corpus_run != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-corpus
+          path: ${{ runner.temp }}/fuzz/prev
+          run-id: ${{ needs.plan.outputs.corpus_run }}
+          github-token: ${{ github.token }}
+
+      - name: Download the shard corpora
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-corpus-*
+          path: ${{ runner.temp }}/fuzz/shards
+
+      - name: Download the piece summaries
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-summary-*
+          path: ${{ runner.temp }}/fuzz/summaries
+
+      - name: Union the corpora
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          merged="$work/merged"
+          mkdir -p "$merged" "$work/prev" "$work/shards"
+          for src in "$work/prev" "$work/shards"/*; do
+            [ -d "$src" ] || continue
+            while IFS= read -r -d '' f; do
+              h=$(sha256sum "$f" | cut -c1-40)
+              [ -e "$merged/$h" ] || cp "$f" "$merged/$h"
+            done < <(find "$src" -type f -print0)
+          done
+          total=$(find "$merged" -type f | wc -l)
+          for src in "$work/prev" "$work/shards"/*; do
+            [ -d "$src" ] || continue
+            n=$( (find "$src" -type f -exec sha256sum {} + || true) | cut -c1-64 | sort -u | wc -l)
+            if [ "$total" -lt "$n" ]; then
+              echo "corpus shrink refused: $total < $n" >&2
+              exit 2
+            fi
+          done
+          echo "merged corpus files: $total"
+
+      - name: Build the fuzz image
+        run: |
+          set -euo pipefail
+          docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
+
+      - name: Shrink the saved copy with cmin
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          mkdir -p "$work/cmin-out" "$work/save"
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp -e FUZZ_MODE=cmin \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work/merged:/seeds:ro" -v "$work/cmin-out:/out" \
+            fuzz-image sh "/repo/$FUZZ_SCRIPT" /out /seeds 1 || echo "cmin run exit $?"
+          if [ -n "$(find "$work/cmin-out/corpus-min" -type f -print -quit 2>/dev/null)" ]; then
+            cp -a "$work/cmin-out/corpus-min/." "$work/save/"
+          else
+            cp -a "$work/merged/." "$work/save/"
+          fi
+          echo "saved corpus files: $(find "$work/save" -type f | wc -l) of $(find "$work/merged" -type f | wc -l)"
+
+      - name: Upload the merged corpus
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus
+          path: ${{ runner.temp }}/fuzz/save
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Decide the next chunk
+        id: next
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          new_cov=0
+          files=""
+          if [ -d "$work/summaries" ]; then
+            files=$(find "$work/summaries" -type f -name "piece-$PIECES.json" | sort)
+          fi
+          if [ -n "$files" ]; then
+            # shellcheck disable=SC2086
+            new_cov=$(jq -s 'map(.new_coverage_inputs) | add // 0' $files)
+          fi
+          keep_going=false
+          if [ "$new_cov" -gt 0 ]; then keep_going=true; fi
+          echo "keep_going=$keep_going" >> "$GITHUB_OUTPUT"
+          echo "last piece: $new_cov new coverage inputs across shards; next chunk: $keep_going"
+
       - name: Start the next chunk
-        if: success() && steps.piece4.outputs.keep_going == 'true'
+        if: success() && steps.next.outputs.keep_going == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.repository.default_branch }}

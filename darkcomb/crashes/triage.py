@@ -1,0 +1,321 @@
+"""Replay, shrink and dedupe fuzz crashes into ticket drafts.
+
+The checkout of the private corpus is the input. Drafts and the index are
+written to folders the caller names, never inside this repo, because this
+repo is mirrored to a public one. Nothing here talks to a network. A draft is
+text and a minimized input; filing is ``file_tickets``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from darkcomb import repo_root
+from darkcomb.findings.fingerprint import empty_document, fingerprint, observe
+from darkcomb.guard import require_actions
+from darkcomb.shrink.shrink import shrink, shrink_report
+
+TARGET = "patch"
+TOOL_DIR = "gnu-patch"
+KINDS = ("crashes", "hangs")
+TAG_LEN = 16
+MAX_INPUT = 1 << 20
+_SIGNALS = {132: "SIGILL", 134: "SIGABRT", 136: "SIGFPE", 139: "SIGSEGV"}
+_SKIP_FRAME = ("__interceptor_", "__asan", "__sanitizer", "__ubsan")
+_SKIP_WHERE = ("libasan", "libclang_rt", "compiler-rt", "sanitizer_common")
+_ASAN = re.compile(r"ERROR: AddressSanitizer: ([A-Za-z0-9_-]+)")
+_UBSAN = re.compile(r"(\S+?):(\d+):\d+: runtime error: (.*)")
+_FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+in\s+(\S+)\s+(\S+)")
+_BARE_FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+\(([^)+]+)\+(0x[0-9a-f]+)\)")
+
+
+class Outcome(NamedTuple):
+    """One failure. ``location`` is None for a hang until it is shrunk."""
+
+    failure_type: str
+    location: str | None
+    stack: str
+
+
+Run = Callable[[bytes], "Outcome | None"]
+
+
+def classify(returncode: int, output: str, timed_out: bool) -> Outcome | None:
+    """Name a replay's failure, or None when the input does not crash or hang."""
+    if timed_out or returncode == 124:
+        return Outcome("timeout", None, "")
+    asan = _ASAN.search(output)
+    if asan:
+        return Outcome(f"asan:{asan.group(1)}", _top_frame(output), _stack(output))
+    ubsan = _UBSAN.search(output)
+    if ubsan:
+        text = re.sub(r"0x[0-9a-f]+|\d+", "N", ubsan.group(3)).split(":")[0].strip()
+        where = f"{os.path.basename(ubsan.group(1))}:{ubsan.group(2)}"
+        return Outcome(f"ubsan:{text[:80]}", where, _stack(output))
+    code = -returncode if returncode < 0 else returncode
+    name = signal.Signals(code).name if returncode < 0 else _SIGNALS.get(returncode)
+    if name:
+        return Outcome(f"signal:{name}", "no-stack", _stack(output))
+    return None
+
+
+def triage(
+    inputs: list[tuple[str, bytes]],
+    run: Run,
+    index: dict[str, Any],
+    *,
+    max_calls: int = 2000,
+) -> list[dict[str, Any]]:
+    """Fold ``inputs`` into ``index`` and return one draft per new fingerprint."""
+    drafts: list[dict[str, Any]] = []
+    for _name, data in inputs:
+        found = run(data)
+        if found is None:
+            continue
+        if found.location is not None:
+            fp = fingerprint(found.location, found.failure_type)
+            if _known(index, fp):
+                observe(index, location=found.location, failure_type=found.failure_type, input_bytes=data)
+                continue
+        small = shrink(data, _same(run, found), max_calls=max_calls)
+        final = _settle(run, small["data"], found)
+        fp = fingerprint(final.location, final.failure_type)
+        known = _known(index, fp)
+        observe(index, location=final.location, failure_type=final.failure_type, input_bytes=small["data"])
+        if not known:
+            drafts.append(_draft(fp, final, small["data"], shrink_report(data, small)))
+    return drafts
+
+
+def write_drafts(drafts: list[dict[str, Any]], folder: Path) -> None:
+    """Write ``<fp>.json`` (title and body) and ``<fp>.repro`` for each draft."""
+    refuse_inside_repo(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for draft in drafts:
+        stem = draft["fingerprint"][:TAG_LEN]
+        meta = {key: draft[key] for key in ("fingerprint", "location", "failure_type", "title", "body")}
+        (folder / f"{stem}.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        (folder / f"{stem}.repro").write_bytes(draft["repro"])
+
+
+def load_index(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return empty_document(TARGET)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("target") != TARGET or not isinstance(document.get("findings"), list):
+        raise SystemExit(f"unexpected crash index: {path}")
+    return document
+
+
+def save_index(path: Path, document: dict[str, Any]) -> None:
+    refuse_inside_repo(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def shell_runner(template: str, timeout: int) -> Run:
+    """Run ``template`` (``{input}`` is a temp file) for each input."""
+    if "{input}" not in template:
+        raise SystemExit("--replay needs {input}")
+
+    def run(data: bytes) -> Outcome | None:
+        with tempfile.NamedTemporaryFile(prefix="darkcomb-crash-") as handle:
+            handle.write(data)
+            handle.flush()
+            command = template.replace("{input}", shlex.quote(handle.name))
+            proc = subprocess.Popen(
+                ["sh", "-c", command],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                out, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                return classify(0, "", True)
+        return classify(proc.returncode, out[:MAX_INPUT].decode("utf-8", "replace"), False)
+
+    return run
+
+
+def run_triage(args) -> int:
+    """The ``darkcomb crashes triage`` command."""
+    require_actions("crashes-triage")
+    corpus = Path(args.corpus).expanduser()
+    drafts_dir = Path(args.drafts).expanduser()
+    index_path = Path(args.index).expanduser()
+    refuse_inside_repo(drafts_dir)
+    refuse_inside_repo(index_path)
+    inputs = read_inputs(corpus)
+    index = load_index(index_path)
+    drafts = triage(inputs, shell_runner(args.replay, args.timeout), index, max_calls=args.max_calls)
+    write_drafts(drafts, drafts_dir)
+    save_index(index_path, index)
+    print(f"crashes: {len(inputs)} inputs, {len(drafts)} new drafts", file=sys.stderr)
+    return 0
+
+
+def read_inputs(corpus: Path) -> list[tuple[str, bytes]]:
+    found: list[tuple[str, bytes]] = []
+    for kind in KINDS:
+        folder = corpus / TOOL_DIR / kind
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            skip = not path.is_file() or path.name.startswith(("README", "."))
+            if not skip and path.stat().st_size <= MAX_INPUT:
+                found.append((f"{kind}/{path.name}", path.read_bytes()))
+    return found
+
+
+def _same(run: Run, first: Outcome) -> Callable[[bytes], bool]:
+    def still_fails(candidate: bytes) -> bool:
+        now = run(candidate)
+        if now is None or now.failure_type != first.failure_type:
+            return False
+        return first.location is None or now.location == first.location
+
+    return still_fails
+
+
+def _settle(run: Run, small: bytes, first: Outcome) -> Outcome:
+    """The outcome for the minimized input. A hang is named after its input."""
+    now = run(small) or first
+    if now.location is None:
+        digest = hashlib.sha256(small).hexdigest()[:TAG_LEN]
+        return Outcome(now.failure_type, f"hang:{digest}", now.stack)
+    return now
+
+
+def _known(index: dict[str, Any], fp: str) -> bool:
+    return any(item["fingerprint"] == fp for item in index["findings"])
+
+
+def _top_frame(output: str) -> str:
+    for line in output.splitlines():
+        frame = _FRAME.match(line)
+        if frame:
+            func, where = frame.groups()
+            if func.startswith(_SKIP_FRAME) or any(bit in where for bit in _SKIP_WHERE):
+                continue
+            parts = where.split(":")
+            name = os.path.basename(parts[0])
+            line_no = f":{parts[1]}" if len(parts) > 1 and parts[1].isdigit() else ""
+            return f"{func} {name}{line_no}"
+        bare = _BARE_FRAME.match(line)
+        if bare and not any(bit in bare.group(1) for bit in _SKIP_WHERE):
+            return f"{os.path.basename(bare.group(1))}+{bare.group(2)}"
+    return "no-frame"
+
+
+def _stack(output: str) -> str:
+    lines = [line.strip() for line in output.splitlines() if line.strip().startswith("#")]
+    return "\n".join(lines[:8])
+
+
+def refuse_inside_repo(path: Path) -> None:
+    """Refuse a path inside this repo: the repo is mirrored to a public one."""
+    resolved = path.expanduser().resolve()
+    root = repo_root().resolve()
+    if resolved == root or root in resolved.parents:
+        raise SystemExit(f"refusing to write crash details inside the repo: {path}")
+
+
+def _draft(fp: str, found: Outcome, small: bytes, report: dict[str, Any]) -> dict[str, Any]:
+    tag = fp[:TAG_LEN]
+    title = f"Fuzz {found.failure_type} at {found.location} [fp:{tag}]"
+    return {
+        "fingerprint": fp,
+        "location": found.location,
+        "failure_type": found.failure_type,
+        "title": _ascii(title),
+        "body": _body(fp, found, small, report),
+        "repro": small,
+    }
+
+
+def _body(fp: str, found: Outcome, small: bytes, report: dict[str, Any]) -> str:
+    lines = [
+        "## Goal",
+        "",
+        (
+            "GNU patch 2.8.1 failed on a fuzz input. Decide whether it is a real GNU "
+            "bug, a distro patch, or noise, and check that patch-rs handles the same "
+            "input without a crash and without differing from GNU. Nothing is "
+            "reported upstream from here (#35 and #37 stay draft only)."
+        ),
+        "",
+        "## Stack on",
+        "",
+        "main",
+        "",
+        "## Needs",
+        "",
+        "Needs: none",
+        "",
+        "## Scope",
+        "",
+        (
+            "No files are listed yet, so the ticket runner will not pick this up. "
+            "Bee scopes the fix and adds the file list."
+        ),
+        "",
+        "## Proof",
+        "",
+        f"- Fingerprint: `{fp}`",
+        f"- Failure: {found.failure_type}",
+        f"- Location: {found.location}",
+        (
+            f"- Input: {len(small)} bytes after shrinking, from "
+            f"{report['original_size']} bytes ({report['calls']} replays"
+            f"{', stopped at the replay limit' if report['limited'] else ''})"
+        ),
+        f"- sha256: `{hashlib.sha256(small).hexdigest()}`",
+    ]
+    if found.stack:
+        lines += ["", "Top of the stack:", "", "```", found.stack, "```"]
+    lines += ["", "Minimized reproducer:", "", *_repro_block(small), ""]
+    lines += [
+        "## Done when",
+        "",
+        "1. Bee has decided what this is (GNU bug, port bug, distro patch, or noise).",
+        (
+            "2. A fix, if any, lands with a locked regression case, with Bee's OK "
+            "for any new test and the count lock."
+        ),
+        "",
+    ]
+    return _ascii("\n".join(lines))
+
+
+def _repro_block(data: bytes) -> list[str]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and "```" not in text and all(
+        char in "\n\t" or char.isprintable() for char in text
+    ):
+        return ["```", text.rstrip("\n"), "```"]
+    return ["Bytes as hex:", "", "```", data.hex(), "```"]
+
+
+def _ascii(text: str) -> str:
+    if "\u2014" in text or "\u2013" in text:
+        raise ValueError("draft text contains a non-ascii dash")
+    return text

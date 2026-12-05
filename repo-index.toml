@@ -12,3 +12,8 @@ command = "./check.sh"            # the test command
 enabled = true
 containerfile = "containers/Containerfile.gnu-patch-fuzz"
 script = "containers/gnu-patch-fuzz.sh"
+
+[site]
+description = "Finds untested edge cases in GNU tools and their Rust ports."
+status = "in-progress"
+category = "other"

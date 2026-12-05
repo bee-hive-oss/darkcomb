@@ -11,15 +11,20 @@ name: Fuzz
 # the fine-grained token in the DARKCOMB_CORPUS_TOKEN secret (contents read and write on that repo only).
 # This repo's own job permissions stay read-only. The token is only used by git on the runner, never inside
 # a fuzz container. Layout on its main: <tool>/corpus/ (the cmin'd corpus, files named by content hash),
-# <tool>/crashes/ (crash and hang inputs, grow-only, never cmin'd), shared/. <tool> is the declared script's
+# <tool>/crashes/ (crash and hang inputs, grow-only, never cmin'd), <tool>/coverage/ (latest gcov and
+# optional grouped report from one replay of the cmin'd union), <tool>/coverage-findings/ (inputs the
+# coverage replay skipped, grow-only, never public), shared/. <tool> is the declared script's
 # name without -fuzz.sh (gnu-patch).
 # After every piece, finished, failed or timed out (only a skipped piece is not saved), the shard force-
 # updates refs/fuzz/<run>/shard-<N> in the private repo with its corpus, crashes and AFL state tar
 # (crashes/ and hangs/ left out of the tar). Shards never touch main, so five jobs cannot conflict.
 # The merge job, the only writer of main, unions main's corpus with the shard corpora (grow-only: it refuses
-# a result smaller than any input), runs the script with FUZZ_MODE=cmin on that union, commits the cmin'd
-# corpus and the new crash files to main, keeps one single-commit state ref per shard at
+# a result smaller than any input), runs the script with FUZZ_MODE=cmin on that union, then once replays
+# the cmin'd union through the coverage build, commits the cmin'd corpus, the new crash files, the
+# coverage snapshot and any new coverage findings to main, keeps one single-commit state ref per shard at
 # refs/fuzz/state/shard-<N> (outside main's history, so main stays small), and deletes the run's refs.
+# If the replay script or coverage image is missing, or replay fails, corpus and crashes are still
+# published and the previous coverage snapshot is left as-is.
 # That cmin of the saved copy is the one written exception to grow-only. The next run reads <tool>/corpus/
 # and its shard's state ref back from the private repo. Until the private corpus has files, a run also
 # seeds from the last public fuzz-corpus artifact (one-time fallback from before #104).
@@ -474,7 +479,7 @@ jobs:
     needs: [plan, fuzz]
     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.mode == 'full' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: write
@@ -572,7 +577,26 @@ jobs:
         if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          mkdir -p "$work"
+          cov_cf="${FUZZ_CONTAINERFILE%-fuzz}"
+          if [ -n "$cov_cf" ] && [ "$cov_cf" != "$FUZZ_CONTAINERFILE" ] && [ -f "$GITHUB_WORKSPACE/$cov_cf" ]; then
+            docker build -t coverage-image -f "$cov_cf" . > "$work/coverage-build.log" 2>&1 &
+            cov_pid=$!
+          else
+            cov_pid=
+            echo "replay skipped later: coverage Containerfile is not in the tested commit"
+          fi
           docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
+          if [ -n "$cov_pid" ]; then
+            if wait "$cov_pid"; then
+              echo "coverage image built"
+              : > "$work/coverage-image-ready"
+            else
+              echo "coverage image build failed; replay will be skipped"
+              tail -n 40 "$work/coverage-build.log" || true
+            fi
+          fi
 
       - name: Shrink the saved copy with cmin
         if: env.HAS_CORPUS_TOKEN == 'true'
@@ -589,6 +613,61 @@ jobs:
             cp -a "$work/merged/." "$work/save/"
           fi
           echo "saved corpus files: $(find "$work/save" -type f | wc -l) of $(find "$work/merged" -type f | wc -l)"
+
+      - name: Replay the corpus through the coverage build
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fuzz"
+          replay="${FUZZ_SCRIPT%.sh}-replay.sh"
+          cov_cf="${FUZZ_CONTAINERFILE%-fuzz}"
+          mkdir -p "$work/coverage-out"
+          skip() { echo "replay skipped: $1"; exit 0; }
+          [ -f "$GITHUB_WORKSPACE/$replay" ] || skip "$replay is not in the tested commit"
+          if [ -z "$cov_cf" ] || [ "$cov_cf" = "$FUZZ_CONTAINERFILE" ] || [ ! -f "$GITHUB_WORKSPACE/$cov_cf" ]; then
+            skip "$cov_cf is not in the tested commit"
+          fi
+          [ -f "$work/coverage-image-ready" ] || skip "coverage image was not built"
+          if [ -z "$(find "$work/save" -type f -print -quit 2>/dev/null)" ]; then
+            skip "no cmin'd corpus to replay"
+          fi
+          set +e
+          timeout 10m docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e REPLAY_TIMEOUT=2 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work/save:/corpus:ro" -v "$work/coverage-out:/out" \
+            coverage-image sh "/repo/$replay" /corpus /out
+          st=$?
+          set -e
+          if [ "$st" -ne 0 ]; then
+            echo "replay failed (exit $st); coverage will not be published"
+            rm -rf "$work/coverage-out"
+            mkdir -p "$work/coverage-out"
+            exit 0
+          fi
+          if [ -z "$(find "$work/coverage-out" -type f \( -name '*.gcov.json' -o -name '*.gcov.json.gz' \) -print -quit 2>/dev/null)" ]; then
+            echo "replay produced no gcov JSON; coverage will not be published"
+            rm -rf "$work/coverage-out"
+            mkdir -p "$work/coverage-out"
+            exit 0
+          fi
+          echo "replay ok"
+          help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --help 2>/dev/null || true)
+          case "$help" in
+            *"--replay"*) has_replay=1 ;;
+            *) has_replay=0 ;;
+          esac
+          case "$help" in
+            *"--out"*) has_out=1 ;;
+            *) has_out=0 ;;
+          esac
+          if [ "$has_replay" -ne 1 ] || [ "$has_out" -ne 1 ]; then
+            echo "fuzzcov report skipped: python3 -m darkcomb fuzzcov report --replay/--out is not available"
+          elif PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --replay "$work/coverage-out" --out "$work/coverage-out"; then
+            echo "fuzzcov report written"
+          else
+            echo "fuzzcov report failed; gcov will still be published"
+          fi
+          exit 0
 
       - name: Publish to the private repo
         if: env.HAS_CORPUS_TOKEN == 'true'
@@ -612,16 +691,37 @@ jobs:
             h=$(sha256sum "$f" | cut -c1-40)
             [ -e "$dest/crashes/$h" ] || cp "$f" "$dest/crashes/$h"
           done < <(find "$work/shard-crashes" -type f -print0)
+          cov_n=0
+          if [ -n "$(find "$work/coverage-out" -type f \( -name '*.gcov.json' -o -name '*.gcov.json.gz' \) -print -quit 2>/dev/null)" ]; then
+            mkdir -p "$dest/coverage"
+            find "$dest/coverage" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+            find "$work/coverage-out" -maxdepth 1 -type f -exec cp -a {} "$dest/coverage/" \;
+            cov_n=$(find "$dest/coverage" -type f | wc -l)
+          fi
+          if [ -d "$work/coverage-out/findings" ]; then
+            mkdir -p "$dest/coverage-findings"
+            while IFS= read -r -d '' f; do
+              h=$(sha256sum "$f" | cut -c1-40)
+              [ -e "$dest/coverage-findings/$h" ] || cp "$f" "$dest/coverage-findings/$h"
+            done < <(find "$work/coverage-out/findings" -type f -print0)
+          fi
           git -C "$repo" add -A
           corpus_n=$(find "$dest/corpus" -type f | wc -l)
           crash_n=$(find "$dest/crashes" -type f | wc -l)
           if git -C "$repo" diff --cached --quiet; then
             echo "private main unchanged"
           else
+            msg="fuzz run $GITHUB_RUN_ID: $corpus_n corpus files, $crash_n crash and hang files"
+            if [ "$cov_n" -gt 0 ]; then
+              msg="$msg, $cov_n coverage files"
+            fi
             git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
-              commit -q -m "fuzz run $GITHUB_RUN_ID: $corpus_n corpus files, $crash_n crash and hang files"
+              commit -q -m "$msg"
             git -C "$repo" push -q origin HEAD:refs/heads/main
             echo "private main: $corpus_n corpus files, $crash_n crash and hang files"
+            if [ "$cov_n" -gt 0 ]; then
+              echo "private main coverage files: $cov_n"
+            fi
           fi
           for tar in "$work/states"/shard-*.tar.gz; do
             [ -f "$tar" ] || continue

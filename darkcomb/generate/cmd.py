@@ -50,12 +50,29 @@ def register(subparsers) -> None:
         default=None,
         help="ranked json that favors themes; default is results/<format>/ranked.json",
     )
+    command.add_argument(
+        "--touched",
+        action="append",
+        default=[],
+        help="changed path; keep only ranked spots in that file (repeatable, needs --aim)",
+    )
+    command.add_argument(
+        "--touched-file",
+        default=None,
+        help="file with one changed path per line, same as --touched",
+    )
     command.set_defaults(func=_run)
 
 
 def _run(args) -> int:
     module = format_module(args.format)
     spots = None if args.aim is None else _load_aim(args.format, args.aim)
+    touched = _touched(args)
+    if touched is not None:
+        if spots is None:
+            raise SystemExit("--touched needs --aim")
+        spots = touched_spots(spots, touched)
+        print(f"{len(spots)} spots matched")
     blobs = module.generate(args.seed, args.count, spots)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -108,3 +125,34 @@ def _one_spot(entry: object) -> tuple[str, int] | None:
     if isinstance(line, bool) or not isinstance(line, int):
         return None
     return file_name, line
+
+
+def _touched(args) -> list[str] | None:
+    """None when no touched paths were given at all."""
+    paths = [path for path in getattr(args, "touched", []) or [] if path]
+    name = getattr(args, "touched_file", None)
+    if name is None and not paths:
+        return None
+    if name:
+        path = Path(name)
+        if not path.is_file():
+            raise SystemExit(f"touched file not found: {path}")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        paths.extend(line.strip() for line in lines if line.strip())
+    return paths
+
+
+def touched_spots(
+    spots: list[tuple[str, int]], touched: list[str]
+) -> list[tuple[str, int]]:
+    """Keep spots whose file is a touched path, or the tail of one.
+
+    ``src/inp.c`` matches ``src/inp.c`` and ``ports/patch/src/inp.c``.
+    """
+    kept = []
+    for file_name, line in spots:
+        for path in touched:
+            if path == file_name or path.endswith("/" + file_name):
+                kept.append((file_name, line))
+                break
+    return kept

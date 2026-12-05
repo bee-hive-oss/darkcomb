@@ -4,8 +4,10 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from darkcomb.cli import build_parser
-from darkcomb.generate.cmd import format_names
+from darkcomb.generate.cmd import format_names, touched_spots
 from darkcomb.generate.patch_gen import THEMES, theme_index
 
 
@@ -120,3 +122,40 @@ def test_bare_aim_reads_results_patch_ranked_json(tmp_path: Path, monkeypatch):
     aim_odd = sum(_theme(blob) == "odd-name" for blob in favored.values())
     assert even_odd == 10
     assert aim_odd > even_odd
+
+
+def test_touched_files_keep_only_matching_ranked_spots(tmp_path: Path, capsys):
+    ranked = tmp_path / "ranked.json"
+    spots = _spots_for("huge", 30) + [
+        {"file": "src/pch.c", "line": line, "rank": 2} for line in range(1, 6)
+    ]
+    _write_ranked(ranked, spots)
+    assert touched_spots([("src/aim.c", 1), ("src/pch.c", 2)], ["ports/patch/src/aim.c"]) == [
+        ("src/aim.c", 1)
+    ]
+    assert touched_spots([("src/aim.c", 1)], ["src/aim.c.orig", "xsrc/aim.c"]) == []
+
+    argv = ["generate", "patch", "--out", str(tmp_path / "hit"), "--seed", "7", "--count", "60"]
+    argv += ["--aim", str(ranked), "--touched", "ports/patch/src/aim.c"]
+    args = build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    assert capsys.readouterr().out.strip() == "30 spots matched"
+    hit = {item.name: item.read_bytes() for item in sorted((tmp_path / "hit").glob("*.patch"))}
+    assert sum(_theme(blob) == "huge" for blob in hit.values()) > 10
+
+    listing = tmp_path / "touched.txt"
+    listing.write_text("README.md\ndarkcomb/cli.py\n", encoding="utf-8")
+    argv = ["generate", "patch", "--out", str(tmp_path / "miss"), "--seed", "7", "--count", "60"]
+    argv += ["--aim", str(ranked), "--touched-file", str(listing)]
+    args = build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    assert capsys.readouterr().out.strip() == "0 spots matched"
+    even = _run(tmp_path / "even", seed=7, count=60)
+    miss = {item.name: item.read_bytes() for item in sorted((tmp_path / "miss").glob("*.patch"))}
+    assert miss == even
+
+    argv = ["generate", "patch", "--out", str(tmp_path / "x"), "--seed", "1", "--count", "1"]
+    args = build_parser().parse_args(argv + ["--touched", "src/aim.c"])
+    with pytest.raises(SystemExit) as caught:
+        args.func(args)
+    assert "--aim" in str(caught.value)

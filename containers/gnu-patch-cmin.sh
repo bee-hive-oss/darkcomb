@@ -6,11 +6,23 @@
 # temp directory, and locked cases are written under LOCKED_DIR. The live
 # corpus is not shrunk in place.
 #
-# Usage: gnu-patch-cmin.sh CORPUS_DIR LOCKED_DIR
+# Usage: gnu-patch-cmin.sh CORPUS_DIR LOCKED_DIR [cmin-only]
+#
+# With cmin-only, the afl-cmin result is copied flat into LOCKED_DIR and
+# the script stops: no afl-tmin and no locked cases. gnu-patch-fuzz.sh
+# uses that to shrink the saved fuzz corpus.
 set -eu
 
 CORPUS=${1:?corpus directory}
 LOCKED=${2:?locked cases directory}
+ONLY=${3:-}
+case $ONLY in
+	''|cmin-only) ;;
+	*)
+		echo "third argument must be cmin-only" >&2
+		exit 2
+		;;
+esac
 
 VERSION=2.8.1
 BINARY="/opt/gnu/patch-${VERSION}/bin/patch"
@@ -59,6 +71,20 @@ fresh_work
 	cd "$STAGE/work"
 	afl-cmin -i "$STAGE/in" -o "$STAGE/cmin" -m none -- "$BINARY" -p0
 )
+
+if [ "$ONLY" = cmin-only ]; then
+	kept=0
+	for input in "$STAGE/cmin"/*; do
+		[ -f "$input" ] || continue
+		cp -a "$input" "$LOCKED/"
+		kept=$((kept + 1))
+	done
+	if [ "$kept" -lt 1 ]; then
+		echo "afl-cmin kept no files" >&2
+		exit 2
+	fi
+	exit 0
+fi
 
 kept=0
 for input in "$STAGE/cmin"/*; do

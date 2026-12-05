@@ -21,6 +21,36 @@
 # from and written to OUT/corpus. A result that drops a starting file is
 # refused. The helper is darkcomb.corpus.grow. The fuzz image has no
 # Python, so the same rule is also written in shell below.
+#
+# Optional environment:
+#   FUZZ_PIECE  piece number for the summary (default 1)
+#   FUZZ_SHARD  shard (job) number for the summary (default 1)
+#   FUZZ_MODE   fuzz (default) or cmin
+#
+# Resume (#100): when OUT/afl already holds an instance queue from an
+# earlier piece or job, that instance restarts with `-i -` and
+# AFL_AUTORESUME=1 (plus AFL_FAST_CAL=1, so the restored queue is not
+# calibrated at full cost again). With no saved state the run starts from
+# the seeds as before. Caller seeds that are not already in a queue are
+# added as OUT/afl/foreign/queue, which the main instance imports through
+# the normal AFL sync (AFL_IMPORT_FIRST=1, so at start). The shared GitHub workflow keeps that state in
+# Actions artifacts. Artifacts last 90 days and then vanish. The Actions
+# cache can be evicted earlier and is not a backup. No third store.
+#
+# Log (#101): the AFL logs stay as files under OUT. The run log prints one
+# count line per log and at most 20 abort lines. No crash inputs and no
+# sanitizer text go to the run log, because the GitHub repo is public.
+# SIGTERM or SIGINT stops AFL, then the crashes, the summary, and the corpus
+# are still written, and the script exits 0.
+#
+# Summary (#105): every piece writes OUT/piece-summary.json with plain keys.
+#
+# FUZZ_MODE=cmin (#101): no fuzzing. SEEDS is a grow-only union made by the
+# caller. afl-cmin shrinks it into OUT/corpus-min for the saved artifact.
+# This is the one written exception to the grow-only rule (#86): the union
+# is built first and refuses a shrink, then only the saved copy is cmin'd.
+# Crash and hang inputs are never cmin'd or dropped. A cmin failure keeps
+# the whole union.
 set -eu
 
 # True for an empty file or one line that is not a diff header.
@@ -99,24 +129,146 @@ build_patch() {
 	)
 }
 
-# Print one AFL log. The first calibration warning stays. Repeats are counted.
-# Errors, crashes, hangs, and sanitizer lines are not that pattern.
-show_fuzz_log() {
+# One count line per AFL log, plus at most 20 abort lines. The full log
+# stays in the file.
+quiet_log() {
 	log=$1
 	[ -f "$log" ] || return 0
-	awk '
-		/\[!\] WARNING: instability detected during calibration/ {
-			count++
-			if (count == 1) print
-			next
+	awk -v name="$(basename "$log")" '
+		/instability detected during calibration/ { warn++ }
+		/PROGRAM ABORT|SYSTEM ERROR/ {
+			if (shown < 20) {
+				print "  " $0
+				shown++
+			}
 		}
-		{ print }
+		{ lines++ }
 		END {
-			if (count > 1)
-				printf "suppressed %d repeated instability calibration warnings\n", count - 1
+			printf "afl log %s: %d lines, %d instability warnings\n", name, lines, warn
 		}
 	' "$log"
 }
+
+# True when one instance left a queue that AFL can resume.
+has_queue() {
+	[ -n "$(find "$1/afl/$2/queue" -maxdepth 1 -type f -name 'id:*' -print -quit 2>/dev/null)" ]
+}
+
+# The -i value for one instance: `-` to resume its saved queue, otherwise
+# the seed directory.
+afl_in() {
+	if has_queue "$1" "$2"; then
+		printf '%s\n' -
+	else
+		printf '%s\n' "$3"
+	fi
+}
+
+# Add caller seeds that no queue holds yet as OUT/afl/foreign/queue/id:N.
+# The folder only grows, so AFL's sync position for it stays valid.
+stage_foreign() {
+	out=$1
+	seeds=$2
+	[ -d "$seeds" ] || return 0
+	dir=$out/afl/foreign/queue
+	mkdir -p "$dir"
+	known=$out/afl/.known-hashes
+	find "$out/afl" -path '*/queue/id:*' -type f -exec sha256sum {} + 2>/dev/null \
+		| cut -c1-64 | sort -u > "$known"
+	next=$(find "$dir" -maxdepth 1 -type f -name 'id:*' | wc -l | tr -d ' ')
+	added=0
+	for input in "$seeds"/*; do
+		[ -f "$input" ] || continue
+		hash=$(sha256sum < "$input" | cut -c1-64)
+		if grep -qx "$hash" "$known"; then
+			continue
+		fi
+		cp "$input" "$dir/$(printf 'id:%06d,orig:foreign' "$next")"
+		printf '%s\n' "$hash" >> "$known"
+		next=$((next + 1))
+		added=$((added + 1))
+	done
+	rm -f "$known"
+	echo "foreign inputs added: $added"
+}
+
+# Write OUT/piece-summary.json from every instance's fuzzer_stats.
+write_piece_summary() {
+	out=$1
+	piece=$2
+	minutes=$3
+	shard=$4
+	for value in "$piece" "$minutes" "$shard"; do
+		case $value in
+			''|*[!0-9]*)
+				echo "summary numbers must be integers" >&2
+				return 2
+				;;
+		esac
+	done
+	new_cov=$(find "$out/afl" -path '*/queue/*' -type f -name '*+cov*' 2>/dev/null | wc -l | tr -d ' ')
+	dirs=""
+	for dir in "$out/afl"/*; do
+		[ -d "$dir" ] || continue
+		[ "$(basename "$dir")" = foreign ] && continue
+		if [ -f "$dir/fuzzer_stats" ] || [ -d "$dir/queue" ]; then
+			dirs="$dirs $dir"
+		fi
+	done
+	# shellcheck disable=SC2086
+	awk -v piece="$piece" -v minutes="$minutes" -v shard="$shard" -v newcov="$new_cov" '
+		function num(v) {
+			sub(/%$/, "", v)
+			if (v ~ /^-?[0-9]+(\.[0-9]+)?$/) return v
+			return "null"
+		}
+		function pick(a, b) {
+			if (a in st) return num(st[a])
+			if (b != "" && (b in st)) return num(st[b])
+			return "null"
+		}
+		BEGIN {
+			sep = ""
+			body = ""
+			corpus_max = 0
+			execs = 0
+			crashes = 0
+			hangs = 0
+			for (i = 1; i < ARGC; i++) {
+				dir = ARGV[i]
+				n = split(dir, parts, "/")
+				name = parts[n]
+				delete st
+				file = dir "/fuzzer_stats"
+				while ((getline line < file) > 0) {
+					k = line
+					sub(/[ \t]*:.*$/, "", k)
+					v = line
+					sub(/^[^:]*:[ \t]*/, "", v)
+					st[k] = v
+				}
+				close(file)
+				cc = pick("corpus_count", "paths_total")
+				ed = pick("execs_done", "")
+				sc = pick("saved_crashes", "unique_crashes")
+				sh = pick("saved_hangs", "unique_hangs")
+				if (cc != "null" && cc + 0 > corpus_max) corpus_max = cc + 0
+				if (ed != "null") execs += ed
+				if (sc != "null") crashes += sc
+				if (sh != "null") hangs += sh
+				body = body sep sprintf("{\"name\": \"%s\", \"corpus_count\": %s, \"execs_done\": %s, \"execs_per_sec\": %s, \"stability\": %s, \"bitmap_cvg\": %s, \"saved_crashes\": %s, \"saved_hangs\": %s, \"edges_found\": %s, \"total_edges\": %s, \"run_time\": %s}", name, cc, ed, pick("execs_per_sec", ""), pick("stability", "stability_factor"), pick("bitmap_cvg", ""), sc, sh, pick("edges_found", ""), pick("total_edges", ""), pick("run_time", ""))
+				sep = ", "
+			}
+			printf "{\"schema\": \"darkcomb.fuzz-piece.v1\", \"piece\": %d, \"shard\": %d, \"minutes\": %d, \"new_coverage_inputs\": %d, \"instances\": [%s], \"totals\": {\"corpus_count\": %d, \"execs_done\": %.0f, \"saved_crashes\": %d, \"saved_hangs\": %d}}\n", piece, shard, minutes, newcov, body, corpus_max, execs, crashes, hangs
+		}
+	' $dirs > "$out/piece-summary.json.tmp"
+	mv "$out/piece-summary.json.tmp" "$out/piece-summary.json"
+}
+
+# Tests source this file for the helpers above and stop here.
+if [ -n "${DARKCOMB_FUZZ_FUNCS_ONLY:-}" ]; then
+	return 0 2>/dev/null || exit 0
+fi
 
 OUT=${1:?output directory}
 SEEDS=${2:?seeds directory}
@@ -178,6 +330,18 @@ if [ ! -x "$BINARY" ] || [ ! -x "$PLAIN_BINARY" ]; then
 	fi
 fi
 
+PIECE=${FUZZ_PIECE:-1}
+SHARD=${FUZZ_SHARD:-1}
+MODE=${FUZZ_MODE:-fuzz}
+for value in "$PIECE" "$SHARD"; do
+	case $value in
+		''|*[!0-9]*)
+			echo "FUZZ_PIECE and FUZZ_SHARD must be integers" >&2
+			exit 2
+			;;
+	esac
+done
+
 mkdir -p "$OUT"
 OUT=$(CDPATH= cd -- "$OUT" && pwd)
 if [ -d "$SEEDS" ]; then
@@ -186,6 +350,51 @@ fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 CORPUS=$SCRIPT_DIR/gnu-patch-seeds
+
+case $MODE in
+	fuzz) ;;
+	cmin)
+		# Shrink the caller's grow-only union for the saved copy only.
+		if [ ! -d "$SEEDS" ]; then
+			echo "missing seeds: $SEEDS" >&2
+			exit 2
+		fi
+		stage=$OUT/cmin-in
+		rm -rf "$stage" "$OUT/corpus-min"
+		mkdir -p "$stage"
+		if [ -d "$CORPUS/orig" ]; then
+			cp -a "$CORPUS/orig" "$stage/orig"
+		fi
+		total=0
+		for input in "$SEEDS"/*; do
+			[ -f "$input" ] || continue
+			cp "$input" "$stage/"
+			total=$((total + 1))
+		done
+		kept=0
+		if [ "$total" -gt 0 ] && timeout 600 sh "$SCRIPT_DIR/gnu-patch-cmin.sh" \
+			"$stage" "$OUT/corpus-min" cmin-only >"$OUT/cmin.log" 2>&1; then
+			kept=$(find "$OUT/corpus-min" -maxdepth 1 -type f | wc -l | tr -d ' ')
+		fi
+		if [ "$kept" -lt 1 ]; then
+			rm -rf "$OUT/corpus-min"
+			mkdir -p "$OUT/corpus-min"
+			for input in "$SEEDS"/*; do
+				[ -f "$input" ] || continue
+				cp "$input" "$OUT/corpus-min/"
+			done
+			echo "cmin: failed or empty, kept all $total"
+		else
+			echo "cmin: kept $kept of $total"
+		fi
+		rm -rf "$stage"
+		exit 0
+		;;
+	*)
+		echo "FUZZ_MODE must be fuzz or cmin" >&2
+		exit 2
+		;;
+esac
 WORK=$OUT/work
 INPUTS=$OUT/afl-seeds
 rm -rf "$WORK" "$INPUTS"
@@ -243,57 +452,77 @@ if [ "$cores" -lt 1 ]; then
 	cores=1
 fi
 secondaries=$((cores - 1))
+# Resume from a saved main queue. Without one, start clean from the seeds.
+if has_queue "$OUT" main; then
+	export AFL_AUTORESUME=1
+	export AFL_FAST_CAL=1
+	# Sync first, so the main instance imports foreign/queue at start
+	# instead of after AFL's sync interval (longer than one piece).
+	export AFL_IMPORT_FIRST=1
+	echo "resume: saved AFL state found"
+	stage_foreign "$OUT" "$SEEDS"
+else
+	rm -rf "$OUT/afl"
+	echo "resume: no saved AFL state, starting from seeds"
+fi
 cd "$WORK"
 # One -M main on the sanitizer binary. One -S secondary per remaining core
 # on the plain binary. nproc 1 starts only the main. Every instance shares
 # -o "$OUT/afl" and still passes -p0 and -m none.
 echo "afl main plus $secondaries secondaries"
-set +e
-afl-fuzz -i "$INPUTS" -o "$OUT/afl" -M main -V "$LIMIT" -m none -- "$BINARY" -p0 \
-	>"$OUT/afl-fuzz.log" 2>&1 &
-main_pid=$!
+main_pid=""
 sec_pids=""
+stopping=0
+stop_afl() {
+	stopping=1
+	for pid in $main_pid $sec_pids; do
+		kill -TERM "$pid" 2>/dev/null || true
+	done
+}
+trap stop_afl INT TERM
+set +e
+afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -M main -V "$LIMIT" -m none \
+	-- "$BINARY" -p0 >"$OUT/afl-fuzz.log" 2>&1 &
+main_pid=$!
 # Give the main instance a moment to create the shared sync dir. A missing
 # directory does not abort the run; the secondaries still start.
 if [ "$secondaries" -gt 0 ]; then
 	waited=0
-	while [ "$waited" -lt 10 ] && [ ! -d "$OUT/afl/main" ]; do
+	while [ "$waited" -lt 10 ] && [ ! -d "$OUT/afl/main" ] && [ "$stopping" -eq 0 ]; do
 		sleep 1
 		waited=$((waited + 1))
 	done
 fi
 i=1
-while [ "$i" -le "$secondaries" ]; do
+while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
 	env -u AFL_USE_ASAN -u AFL_USE_UBSAN \
-		afl-fuzz -i "$INPUTS" -o "$OUT/afl" -S "secondary$i" -V "$LIMIT" -m none \
-		-- "$PLAIN_BINARY" -p0 \
+		afl-fuzz -i "$(afl_in "$OUT" "secondary$i" "$INPUTS")" -o "$OUT/afl" -S "secondary$i" \
+		-V "$LIMIT" -m none -- "$PLAIN_BINARY" -p0 \
 		>"$OUT/afl-fuzz-secondary$i.log" 2>&1 &
 	sec_pids="$sec_pids $!"
 	i=$((i + 1))
 done
-wait "$main_pid"
-status=$?
-for pid in $sec_pids; do
-	wait "$pid"
-	sec_status=$?
-	if [ "$status" -eq 0 ]; then
-		status=$sec_status
+# A trapped signal interrupts wait. Wait again until each instance is gone.
+status=0
+for pid in $main_pid $sec_pids; do
+	while :; do
+		wait "$pid"
+		code=$?
+		if kill -0 "$pid" 2>/dev/null; then
+			continue
+		fi
+		break
+	done
+	if [ "$status" -eq 0 ] && [ "$code" -ne 127 ]; then
+		status=$code
 	fi
 done
 set -e
-# The full AFL log stays in the file. The run log prints it once, but
-# repeated calibration warnings are counted instead of copied.
+trap - INT TERM
 for log in "$OUT/afl-fuzz.log" "$OUT"/afl-fuzz-secondary*.log; do
-	[ -f "$log" ] || continue
-	echo "afl log $log"
-	show_fuzz_log "$log"
+	quiet_log "$log"
 done
 echo "afl-fuzz exit $status"
-for stats in "$OUT/afl"/*/fuzzer_stats "$OUT/afl"/fuzzer_stats; do
-	[ -f "$stats" ] || continue
-	echo "fuzzer_stats $stats"
-	cat "$stats"
-done
 
 mkdir -p "$OUT/crashes"
 # Prefix with the instance and the kind so a hang and a crash that share
@@ -306,5 +535,12 @@ for dir in "$OUT/afl"/*/crashes "$OUT/afl"/*/hangs "$OUT/afl"/crashes "$OUT/afl"
 		cp "$input" "$OUT/crashes/${label}-$(basename "$input")"
 	done
 done
+write_piece_summary "$OUT" "$PIECE" "$MINUTES" "$SHARD"
+echo "piece summary $OUT/piece-summary.json"
+cat "$OUT/piece-summary.json"
 publish_corpus "$INPUTS" "$OUT/afl" "$OUT/corpus"
+if [ "$stopping" -eq 1 ]; then
+	echo "stopped early; crashes, summary, and corpus written"
+	exit 0
+fi
 exit "$status"

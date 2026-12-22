@@ -4,4 +4,4 @@ Finds bugs nobody has found yet in GNU tools and their Rust ports by aiming at t
 
 ## License
 
-GNU General Public License, version 3 or later. See `LICENSE`.
+darkcomb is under the GNU Affero General Public License, version 3 or later (see `LICENSE`). A commercial license is available for companies that do not want AGPL terms.

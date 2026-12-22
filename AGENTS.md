@@ -3,7 +3,7 @@
 darkcomb is a fuzzer that finds bugs in GNU tools and their Rust ports by
 aiming at the code no test ever reaches. The design is in `docs/design.md`.
 Python 3.12, standard library first; any added dependency must be pinned.
-License: **GPL-3.0-or-later** (see `LICENSE`). Credited to **Bee, Grok Bot,
+License: **AGPL-3.0-or-later** (see `LICENSE`). Credited to **Bee, Grok Bot,
 and Nori**.
 
 ## Rules

@@ -91,28 +91,38 @@ publish_corpus() {
 		return
 	fi
 	mkdir -p "$dest"
-	start_n=0
+	# Name each kept file by the sha256 of its bytes. Same bytes from two
+	# queues become one file. A starting hash is never dropped (#128).
+	hashes=$(mktemp)
 	for input in "$start"/*; do
 		[ -f "$input" ] || continue
-		cp -a "$input" "$dest/$(basename "$input")"
-		start_n=$((start_n + 1))
+		hash=$(sha256sum "$input" | cut -c1-64)
+		printf '%s\n' "$hash" >> "$hashes"
+		if [ ! -f "$dest/$hash" ]; then
+			cp -a "$input" "$dest/$hash"
+		fi
 	done
+	sort -u -o "$hashes" "$hashes"
 	for dir in "$queue/queue" "$queue"/*/queue; do
 		[ -d "$dir" ] || continue
 		for input in "$dir"/*; do
 			[ -f "$input" ] || continue
-			base=$(basename "$input")
-			if [ ! -e "$dest/$base" ]; then
-				cp -a "$input" "$dest/$base"
+			hash=$(sha256sum "$input" | cut -c1-64)
+			if [ ! -f "$dest/$hash" ]; then
+				cp -a "$input" "$dest/$hash"
 			fi
 		done
 	done
-	dest_n=0
-	for input in "$dest"/*; do
-		[ -f "$input" ] || continue
-		dest_n=$((dest_n + 1))
-	done
-	if [ "$dest_n" -lt "$start_n" ]; then
+	missing=0
+	if [ -s "$hashes" ]; then
+		while IFS= read -r hash; do
+			if [ ! -f "$dest/$hash" ]; then
+				missing=1
+			fi
+		done < "$hashes"
+	fi
+	rm -f "$hashes"
+	if [ "$missing" -eq 1 ]; then
 		echo "corpus shrink refused" >&2
 		exit 2
 	fi
@@ -577,7 +587,8 @@ for dir in "$OUT/afl"/*/crashes "$OUT/afl"/*/hangs "$OUT/afl"/crashes "$OUT/afl"
 	label=$(basename "$(dirname "$dir")")-$(basename "$dir")
 	for input in "$dir"/id:*; do
 		[ -f "$input" ] || continue
-		cp "$input" "$OUT/crashes/${label}-$(basename "$input")"
+		hash=$(sha256sum "$input" | cut -c1-64)
+		cp "$input" "$OUT/crashes/${label}-${hash}"
 	done
 done
 write_piece_summary "$OUT" "$PIECE" "$MINUTES" "$SHARD"

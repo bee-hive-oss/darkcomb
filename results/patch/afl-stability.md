@@ -94,3 +94,35 @@ first secondary is the CmpLog instance: the log says `CmpLog level: 2`,
 Paths are `corpus_count`. The after secondary1 is the CmpLog instance and
 its queue has 1992 files. Stability stayed at about 99.8% or better. The
 after logs show `Loaded 28 extra tokens` from `gnu-patch.dict`.
+
+## Instance strategies (#129)
+
+Every instance is `-S`, including the one named `main`, so resume still
+finds `OUT/afl/main`. There is no `-M`. On shard 1 the first four schedules
+are explore, fast, coe, and rare. Later instances would be explore or fast.
+Shard 2 rotates the first four to fast, coe, rare, and explore. Exactly one
+instance gets MOpt (`-L 0`): index `(SHARD - 1) % cores`. Even indexes set
+`AFL_DISABLE_TRIM=1`. The job also sets `AFL_CMPLOG_ONLY_NEW=1` and
+`AFL_IGNORE_SEED_PROBLEMS=1`. The #118 dictionary, the single CmpLog
+instance, `AFL_FAST_CAL=1`, and `--dry-run -p0` stay. Sanitizers stay on
+main only.
+
+## Measured stability after #129
+
+Local fuzz image `localhost/darkcomb-patch-fuzz:89`, `nproc` forced to 4,
+`FUZZ_SHARD=1`, one 60-second piece from `containers/gnu-patch-seeds/`.
+Dec 23 2026. No corpus bytes were written into the repo.
+
+| instance | schedule | trim | MOpt | CmpLog | execs/s | queue files | stability |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| main | explore | yes | yes | no | none | 3 | none |
+| secondary1 | fast | no | no | yes | 3211.44 | 2317 | 99.82% |
+| secondary2 | coe | yes | no | no | 3125.63 | 1632 | 99.81% |
+| secondary3 | rare | no | no | no | 3239.57 | 2558 | 99.82% |
+
+Main's log enabled `AFL_IGNORE_SEED_PROBLEMS=1` and still aborted with
+"We need at least one valid input seed that does not crash!" The three
+checked-in seeds crash the ASan binary, same as #118, so main has no
+`fuzzer_stats`. The plain secondaries each ran 60 seconds, wrote a queue,
+and stayed at about 99.8% stability or better. Logs showed `Loaded 28 extra
+tokens`, and only secondary1 said `CmpLog level: 2`.

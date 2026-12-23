@@ -288,6 +288,29 @@ write_piece_summary() {
 	mv "$out/piece-summary.json.tmp" "$out/piece-summary.json"
 }
 
+# Power schedule for one instance. Index 0 is main. The first four rotate
+# explore, fast, coe, and rare by shard, so two shards differ. Later
+# instances are explore or fast, which stay the majority.
+schedule_for() {
+	index=$1
+	slot=$(( (SHARD - 1) % 4 ))
+	if [ "$index" -lt 4 ]; then
+		pick=$(( (index + slot) % 4 ))
+		case $pick in
+			0) printf '%s' explore ;;
+			1) printf '%s' fast ;;
+			2) printf '%s' coe ;;
+			3) printf '%s' rare ;;
+		esac
+		return
+	fi
+	if [ $((index % 2)) -eq 0 ]; then
+		printf '%s' explore
+	else
+		printf '%s' fast
+	fi
+}
+
 # Tests source this file for the helpers above and stop here.
 if [ -n "${DARKCOMB_FUZZ_FUNCS_ONLY:-}" ]; then
 	return 0 2>/dev/null || exit 0
@@ -474,6 +497,9 @@ export AFL_NO_AFFINITY=1
 export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
 # Fresh starts and resumes both calibrate quickly (#118).
 export AFL_FAST_CAL=1
+# CmpLog only on new inputs, and a crashing seed must not abort the run.
+export AFL_CMPLOG_ONLY_NEW=1
+export AFL_IGNORE_SEED_PROBLEMS=1
 export AFL_USE_ASAN=1
 export AFL_USE_UBSAN=1
 export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:symbolize=0}"
@@ -498,11 +524,14 @@ else
 	echo "resume: no saved AFL state, starting from seeds"
 fi
 cd "$WORK"
-# One -M main on the sanitizer binary. One -S secondary per remaining core
-# on the plain binary. nproc 1 starts only the main. The first secondary is
-# the CmpLog instance (-c). A one-core job puts -c on main instead, so the
-# job count does not grow. Every instance loads the patch dictionary (-x)
-# and still passes --dry-run, -p0 and -m none (#118).
+# Every instance is -S, including the one named main, so resume still finds
+# OUT/afl/main. Do not use -M: it forces the old seed walk and rejects every
+# schedule except fast and explore. One -S secondary per remaining core uses
+# the plain binary. nproc 1 starts only main. The first secondary is the
+# CmpLog instance (-c). A one-core job puts -c on main instead, so the job
+# count does not grow. Exactly one instance gets MOpt (-L 0). Even indexes
+# set AFL_DISABLE_TRIM=1. Every instance loads the patch dictionary (-x)
+# and still passes --dry-run, -p0 and -m none (#118, #129).
 DICT=$SCRIPT_DIR/gnu-patch.dict
 if [ ! -f "$DICT" ]; then
 	echo "missing AFL dictionary: $DICT" >&2
@@ -524,12 +553,18 @@ stop_afl() {
 }
 trap stop_afl INT TERM
 set +e
-main_extra=""
+# Index 0 is main. (SHARD-1) % cores picks the single MOpt instance.
+mopt=$(( (SHARD - 1) % cores ))
+main_extra="-p $(schedule_for 0)"
+if [ "$mopt" -eq 0 ]; then
+	main_extra="$main_extra -L 0"
+fi
 if [ "$secondaries" -lt 1 ]; then
-	main_extra="-c $CMPLOG_BINARY"
+	main_extra="$main_extra -c $CMPLOG_BINARY"
 fi
 # shellcheck disable=SC2086
-afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -M main \
+env AFL_DISABLE_TRIM=1 \
+	afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -S main \
 	$main_extra -x "$DICT" -V "$LIMIT" -m none \
 	-- "$BINARY" --dry-run -p0 >"$OUT/afl-fuzz.log" 2>&1 &
 main_pid=$!
@@ -544,12 +579,19 @@ if [ "$secondaries" -gt 0 ]; then
 fi
 i=1
 while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
-	extra=""
+	extra="-p $(schedule_for "$i")"
+	if [ "$i" -eq "$mopt" ]; then
+		extra="$extra -L 0"
+	fi
 	if [ "$i" -eq 1 ]; then
-		extra="-c $CMPLOG_BINARY"
+		extra="$extra -c $CMPLOG_BINARY"
+	fi
+	sec_trim=""
+	if [ $((i % 2)) -eq 0 ]; then
+		sec_trim="AFL_DISABLE_TRIM=1"
 	fi
 	# shellcheck disable=SC2086
-	env -u AFL_USE_ASAN -u AFL_USE_UBSAN \
+	env -u AFL_USE_ASAN -u AFL_USE_UBSAN $sec_trim \
 		afl-fuzz -i "$(afl_in "$OUT" "secondary$i" "$INPUTS")" -o "$OUT/afl" \
 		-S "secondary$i" $extra -x "$DICT" -V "$LIMIT" -m none \
 		-- "$PLAIN_BINARY" --dry-run -p0 \

@@ -59,4 +59,4 @@ In progress. The coverage maps, bug history cross checks, ranking, seed generato
 
 ## License
 
-darkcomb is under the GNU Affero General Public License, version 3 or later (see `LICENSE`). A commercial license is available for companies that do not want AGPL terms.
+darkcomb is under the GNU Affero General Public License, version 3 or later (see `LICENSE`). A commercial license is available for companies that do not want AGPL terms. The commercial license terms are in [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).

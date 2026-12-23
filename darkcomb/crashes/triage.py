@@ -28,7 +28,8 @@ from darkcomb.guard import require_actions
 from darkcomb.shrink.shrink import shrink, shrink_report
 
 TARGET = "patch"
-TOOL_DIR = "gnu-patch"
+TOOL_DIR = "targets/patch"  # shared layout in the private corpus (darkcomb #122)
+OLD_TOOL_DIR = "gnu-patch"  # read until the old paths are removed after the first passing run
 KINDS = ("crashes", "hangs")
 TAG_LEN = 16
 MAX_INPUT = 1 << 20
@@ -233,8 +234,9 @@ def run_triage(args) -> int:
 
 def read_inputs(corpus: Path) -> list[tuple[str, bytes]]:
     found: list[tuple[str, bytes]] = []
+    tool_dir = TOOL_DIR if (corpus / TOOL_DIR).is_dir() else OLD_TOOL_DIR
     for kind in KINDS:
-        folder = corpus / TOOL_DIR / kind
+        folder = corpus / tool_dir / kind
         if not folder.is_dir():
             continue
         for path in sorted(folder.iterdir()):

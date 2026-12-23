@@ -21,9 +21,23 @@ ARG PATCH_SHA256=0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144f
 ENV AFL_USE_ASAN=1
 ENV AFL_USE_UBSAN=1
 
-RUN curl -fsSL -o /tmp/patch.tar.gz \
-        "https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz" \
-    && echo "${PATCH_SHA256}  /tmp/patch.tar.gz" | sha256sum -c \
+RUN set -eu; \
+    mirror="https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz"; \
+    fallback="https://ftp.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz"; \
+    ok=0; \
+    attempt=1; \
+    while [ "$attempt" -le 4 ]; do \
+        if curl -fsSL -o /tmp/patch.tar.gz "$mirror"; then \
+            ok=1; \
+            break; \
+        fi; \
+        attempt=$((attempt + 1)); \
+        sleep 2; \
+    done; \
+    if [ "$ok" -ne 1 ]; then \
+        curl -fsSL -o /tmp/patch.tar.gz "$fallback"; \
+    fi; \
+    echo "${PATCH_SHA256}  /tmp/patch.tar.gz" | sha256sum -c \
     && mkdir -p /opt/src \
     && tar -xzf /tmp/patch.tar.gz -C /opt/src \
     && cp -a "/opt/src/patch-${PATCH_VERSION}" "/opt/src/patch-${PATCH_VERSION}-plain" \

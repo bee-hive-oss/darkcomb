@@ -66,13 +66,24 @@ fresh_work() {
 	fi
 }
 
-fresh_work
-(
-	cd "$STAGE/work"
-	afl-cmin -i "$STAGE/in" -o "$STAGE/cmin" -m none -- "$BINARY" -p0
-)
+# Saved-corpus cmin uses the fuzzer command on the plain binary, one task
+# per core. The locked-case path below still does a real apply with the
+# sanitizer binary. A failure exits, and the caller keeps the whole union.
+cmin_saved() {
+	plain="/opt/gnu/patch-${VERSION}-plain/bin/patch"
+	if [ ! -x "$plain" ]; then
+		echo "missing $plain" >&2
+		exit 2
+	fi
+	fresh_work
+	(
+		cd "$STAGE/work"
+		afl-cmin -i "$STAGE/in" -o "$STAGE/cmin" -m none -T all -- "$plain" --dry-run -p0
+	)
+}
 
 if [ "$ONLY" = cmin-only ]; then
+	cmin_saved
 	kept=0
 	for input in "$STAGE/cmin"/*; do
 		[ -f "$input" ] || continue
@@ -85,6 +96,12 @@ if [ "$ONLY" = cmin-only ]; then
 	fi
 	exit 0
 fi
+
+fresh_work
+(
+	cd "$STAGE/work"
+	afl-cmin -i "$STAGE/in" -o "$STAGE/cmin" -m none -- "$BINARY" -p0
+)
 
 kept=0
 for input in "$STAGE/cmin"/*; do

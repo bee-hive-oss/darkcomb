@@ -16,9 +16,8 @@ from typing import Any
 
 from darkcomb.config import load_target
 from darkcomb.crashes.triage import refuse_inside_repo
-from darkcomb.diff.compare import load_divergences
+from darkcomb.diff.compare import clustered_drafts, load_divergences
 from darkcomb.diff.corpus import (
-    _draft,
     _input_files,
     _write_divergences,
     corpus_plan,
@@ -126,12 +125,13 @@ def compare_unseen(
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             ran = list(pool.map(one, pending))
-    drafts: list[dict[str, Any]] = []
+    fresh: list[tuple[dict[str, Any], bytes]] = []
     for digest, data, case in ran:
         seen.add(digest)
         label = known_label(root, case["input"], data, case, approved)
         if label is None and not case["agree"]:
-            drafts.append(_draft(case, data))
+            fresh.append((case, data))
+    drafts = clustered_drafts(fresh)
     save_ledger(ledger, seen)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)

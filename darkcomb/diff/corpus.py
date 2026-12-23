@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from darkcomb.config import load_target
-from darkcomb.diff.compare import load_divergences
+from darkcomb.diff.compare import clustered_drafts, load_divergences
 from darkcomb.diff.runner import Plan, run_planned
 from darkcomb.findings.fingerprint import fingerprint
 
@@ -119,7 +119,7 @@ def run_corpus_dir(
         raise SystemExit(f"no inputs in {folder}")
     cases: list[dict[str, Any]] = []
     known: list[dict[str, str]] = []
-    drafts: list[dict[str, Any]] = []
+    fresh: list[tuple[dict[str, Any], bytes]] = []
     matched = 0
     for path in files:
         data = path.read_bytes()
@@ -132,8 +132,9 @@ def run_corpus_dir(
         elif case["agree"]:
             matched += 1
         else:
-            drafts.append(_draft(case, data))
+            fresh.append((case, data))
         cases.append(case)
+    drafts = clustered_drafts(fresh)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)
     return {

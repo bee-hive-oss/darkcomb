@@ -7,6 +7,7 @@ that input as an intended divergence.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import tomllib
 from pathlib import Path
@@ -48,6 +49,10 @@ _CTIME = re.compile(
     rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +"
     rb"\d{1,2} \d{2}:\d{2}:\d{2} \d{4}"
 )
+# Absolute paths that end in the patch binary. argv[0] is already "patch"
+# for both sides. A leftover tool path is not a port bug.
+_TOOL_PATH = re.compile(rb"(?:/[\w.+@=-]+)+/patch\b")
+_DIGITS = re.compile(r"\d+")
 
 
 def differences(gnu: dict[str, Any], port: dict[str, Any]) -> list[str]:
@@ -90,6 +95,7 @@ def _normalize_field(value: Any) -> Any:
 
 
 def _normalize_bytes(data: bytes) -> bytes:
+    data = _TOOL_PATH.sub(b"patch", data)
     data = _TEMP_DIR.sub(_temp_dir, data)
     data = _TEMP_SUFFIX.sub(_temp_suffix, data)
     data = _WORK_DIR.sub(b"darkcomb-diff-XXXX", data)
@@ -126,6 +132,88 @@ def _pair_key(pair: tuple[Any, Any]) -> tuple[str, bytes]:
     else:
         blob = repr(data).encode("utf-8", errors="replace")
     return (str(name), blob)
+
+
+def divergence_signature(gnu: dict[str, Any], port: dict[str, Any]) -> str:
+    """Exit codes, differing fields, and a digit-stripped message line.
+
+    The key does not include the input file name, so the same root cause
+    clusters across AFL queue names and across nights.
+    """
+    fields = differences(gnu, port)
+    gnu_exit = "timeout" if gnu.get("timeout") else str(gnu.get("exit_code"))
+    port_exit = "timeout" if port.get("timeout") else str(port.get("exit_code"))
+    template = _message_template(gnu) or _message_template(port)
+    field_key = ",".join(fields) if fields else "none"
+    return f"gnu={gnu_exit}|port={port_exit}|fields={field_key}|msg={template}"
+
+
+def clustered_drafts(items: list[tuple[dict[str, Any], bytes]]) -> list[dict[str, Any]]:
+    """One draft per signature, with a count and up to two example inputs."""
+    from darkcomb.findings.fingerprint import fingerprint
+
+    groups: dict[str, list[tuple[dict[str, Any], bytes]]] = {}
+    order: list[str] = []
+    for case, data in items:
+        sig = str(case.get("signature") or case.get("class") or "diff")
+        if sig not in groups:
+            order.append(sig)
+            groups[sig] = []
+        groups[sig].append((case, data))
+    drafts: list[dict[str, Any]] = []
+    for sig in order:
+        group = groups[sig]
+        case, data = group[0]
+        failure = str(case.get("class") or "diff")
+        location = "sig:" + hashlib.sha256(sig.encode()).hexdigest()[:16]
+        fp = fingerprint(location, failure)
+        examples = [item[0]["input"] for item in group[:2]]
+        shown = ", ".join(examples)
+        body = "\n".join(
+            [
+                "## Goal",
+                "",
+                "GNU patch and the port disagree. Same-signature inputs are one draft.",
+                "Nothing is reported upstream from here.",
+                "",
+                f"- Count: {len(group)}",
+                f"- Examples: {shown}",
+                f"- Signature: {sig}",
+                f"- Fingerprint: `{fp}`",
+                "",
+            ]
+        )
+        title = f"Fuzz {failure} at {location} [fp:{fp[:16]}]"
+        drafts.append(
+            {
+                "fingerprint": fp,
+                "location": location,
+                "failure_type": failure,
+                "title": title,
+                "body": body,
+                "repro": data,
+                "count": len(group),
+                "examples": examples,
+                "signature": sig,
+            }
+        )
+    return drafts
+
+
+def _message_template(run: dict[str, Any]) -> str:
+    text = run.get("stderr") or run.get("stdout") or b""
+    if isinstance(text, str):
+        raw = text.encode("utf-8")
+    elif isinstance(text, bytes):
+        raw = text
+    else:
+        return ""
+    normalized = _normalize_bytes(raw).decode("utf-8", "replace")
+    for line in normalized.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return _DIGITS.sub("N", stripped)[:160]
+    return ""
 
 
 def suggest_class(

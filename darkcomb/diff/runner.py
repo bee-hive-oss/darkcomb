@@ -15,7 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from darkcomb.config import load_target
-from darkcomb.diff.compare import differences, load_divergences, suggest_class
+from darkcomb.diff.compare import (
+    differences,
+    divergence_signature,
+    load_divergences,
+    suggest_class,
+)
 
 # GNU patch 2.8.1 hangs on this shape only as `patch -i INPUT f`. The same
 # bytes on stdin with -p0 exit immediately. `a`, `b`, `c` is the file that
@@ -134,6 +139,7 @@ def run_planned(
         "differences": differences(gnu_run, port_run),
         "gnu": _public_run(gnu, plan, gnu_run),
         "port": _public_run(port, plan, port_run),
+        "signature": divergence_signature(gnu_run, port_run),
     }
     if name in approved:
         case["divergence_reason"] = approved[name]
@@ -183,9 +189,16 @@ def _execute(
 ) -> tuple[bool, int | None, bytes, bytes]:
     stdin_fh = stdin_path.open("rb") if stdin_path is not None else None
     try:
+        binary = argv[0]
+        # Same argv[0], locale, and PATH for both binaries. ed stays on PATH
+        # when it is already there, so one side is not missing it.
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
         proc = subprocess.Popen(
-            argv,
+            ["patch", *argv[1:]],
+            executable=binary,
             cwd=cwd,
+            env=env,
             stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

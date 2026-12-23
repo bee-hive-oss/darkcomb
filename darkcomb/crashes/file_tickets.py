@@ -54,10 +54,11 @@ def file_drafts(
     *,
     do_file: bool,
     out: TextIO | None = None,
+    tool: str = "patch",
 ) -> list[int]:
     """Print each unfiled draft. With ``do_file``, open it and record the number."""
     out = out or sys.stdout
-    index = load_index(index_path)
+    index = load_index(index_path, tool)
     opened: list[int] = []
     for draft in drafts:
         fp = draft["fingerprint"]
@@ -88,11 +89,26 @@ def sync_mirror(repo: str, api: Api, *, do_sync: bool, out: TextIO | None = None
 
 
 def run_file(args) -> int:
+    from darkcomb.crashes import memory
+
     drafts = load_drafts(Path(args.drafts).expanduser())
-    index_path = Path(args.index).expanduser()
+    tool = memory.check_tool(args.tool)
+    corpus = Path(args.corpus).expanduser() if args.corpus else None
+    if args.index:
+        index_path = Path(args.index).expanduser()
+    elif corpus is not None:
+        index_path = memory.index_path(corpus, tool)
+    else:
+        raise SystemExit(
+            "give the private corpus checkout (the crash index is "
+            "targets/<tool>/crashes/index.json there) or --index"
+        )
     refuse_inside_repo(index_path)
     api = make_api(args.api, args.token_file) if args.file else _no_api
-    file_drafts(drafts, index_path, args.repo, api, do_file=args.file)
+    file_drafts(drafts, index_path, args.repo, api, do_file=args.file, tool=tool)
+    if args.push and args.file and corpus is not None:
+        pushed = memory.push_memory(corpus, [index_path], f"crash tickets recorded for {tool} (#125)")
+        print(f"private corpus memory {'pushed' if pushed else 'unchanged'}", file=sys.stderr)
     return 0
 
 

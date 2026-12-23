@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-STATE = Path("~/.local/state/darkcomb")
+STATE = Path("~/.local/state/darkcomb")  # drafts only; the crash index moved to the private corpus (#125)
 API = "http://localhost:3000/api/v1"
 TOKEN_FILE = "~/.config/forgejo-grok-token"
 TICKET_REPO = "bryan/darkcomb"
@@ -29,14 +29,35 @@ def register(subparsers) -> None:
     triage.add_argument("corpus", help="checkout of the private corpus repo")
     triage.add_argument("--replay", required=True, help="shell command; {input} is the file")
     triage.add_argument("--drafts", default=str(STATE / "crash-drafts"))
-    triage.add_argument("--index", default=str(STATE / "crash-index.json"))
+    triage.add_argument(
+        "--index",
+        default=None,
+        help="crash index file (default: targets/<tool>/crashes/index.json in the corpus checkout)",
+    )
+    triage.add_argument("--tool", default="patch", help="tool folder under targets/ in the corpus")
+    triage.add_argument(
+        "--push",
+        action="store_true",
+        help="commit and push the crash index and shared fingerprints to the private repo",
+    )
     triage.add_argument("--timeout", type=int, default=2, help="seconds per replay")
     triage.add_argument("--max-calls", type=int, default=2000, help="replays per shrink")
     triage.set_defaults(func=_triage)
 
     filer = nested.add_parser("file", help="show, or with --file open, ticket drafts")
     filer.add_argument("--drafts", default=str(STATE / "crash-drafts"))
-    filer.add_argument("--index", default=str(STATE / "crash-index.json"))
+    filer.add_argument("corpus", nargs="?", help="checkout of the private corpus repo")
+    filer.add_argument(
+        "--index",
+        default=None,
+        help="crash index file (default: targets/<tool>/crashes/index.json in the corpus checkout)",
+    )
+    filer.add_argument("--tool", default="patch", help="tool folder under targets/ in the corpus")
+    filer.add_argument(
+        "--push",
+        action="store_true",
+        help="commit and push the crash index to the private repo after filing",
+    )
     filer.add_argument("--repo", default=TICKET_REPO)
     filer.add_argument("--api", default=API)
     filer.add_argument("--token-file", default=TOKEN_FILE)

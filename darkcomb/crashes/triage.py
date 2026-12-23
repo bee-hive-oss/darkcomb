@@ -171,11 +171,11 @@ def write_drafts(drafts: list[dict[str, Any]], folder: Path) -> None:
         (folder / f"{stem}.repro").write_bytes(draft["repro"])
 
 
-def load_index(path: Path) -> dict[str, Any]:
+def load_index(path: Path, tool: str = TARGET) -> dict[str, Any]:
     if not path.is_file():
-        return empty_document(TARGET)
+        return empty_document(tool)
     document = json.loads(path.read_text(encoding="utf-8"))
-    if document.get("target") != TARGET or not isinstance(document.get("findings"), list):
+    if document.get("target") != tool or not isinstance(document.get("findings"), list):
         raise SystemExit(f"unexpected crash index: {path}")
     return document
 
@@ -218,29 +218,64 @@ def shell_runner(template: str, timeout: int) -> Run:
 def run_triage(args) -> int:
     """The ``darkcomb crashes triage`` command."""
     require_actions("crashes-triage")
+    from darkcomb.crashes import memory
+
     corpus = Path(args.corpus).expanduser()
+    tool = memory.check_tool(args.tool)
     drafts_dir = Path(args.drafts).expanduser()
-    index_path = Path(args.index).expanduser()
+    # The crash index lives in the private corpus checkout (darkcomb #125),
+    # not in Levo local state. --index still names another file when asked.
+    if args.index:
+        index_path = Path(args.index).expanduser()
+    else:
+        index_path = memory.index_path(corpus, tool)
     refuse_inside_repo(drafts_dir)
     refuse_inside_repo(index_path)
-    inputs = read_inputs(corpus)
-    index = load_index(index_path)
+    inputs = read_inputs(corpus, tool)
+    index = load_index(index_path, tool)
     drafts = triage(inputs, shell_runner(args.replay, args.timeout), index, max_calls=args.max_calls)
     write_drafts(drafts, drafts_dir)
     save_index(index_path, index)
-    print(f"crashes: {len(inputs)} inputs, {len(drafts)} new drafts", file=sys.stderr)
+    memory.link_shared(corpus, tool, index)
+    save_index(index_path, index)
+    lessons = memory.shared_lessons(corpus, tool)
+    if args.push:
+        pushed = memory.push_memory(
+            corpus,
+            [index_path, corpus / memory.SHARED_INDEX],
+            f"crash memory for {tool} (darkcomb #125)",
+        )
+        print(f"private corpus memory {'pushed' if pushed else 'unchanged'}", file=sys.stderr)
+    pulled = sum(len(v) for v in lessons.values())
+    print(
+        f"crashes: {len(inputs)} inputs, {len(drafts)} new drafts, {pulled} shared files pulled in",
+        file=sys.stderr,
+    )
     return 0
 
 
-def read_inputs(corpus: Path) -> list[tuple[str, bytes]]:
+NOT_INPUTS = ("index.json",)  # the crash index lives in crashes/ (darkcomb #125)
+
+
+def read_inputs(corpus: Path, tool: str = TARGET) -> list[tuple[str, bytes]]:
     found: list[tuple[str, bytes]] = []
-    tool_dir = TOOL_DIR if (corpus / TOOL_DIR).is_dir() else OLD_TOOL_DIR
+    wanted = f"targets/{tool}"
+    if (corpus / wanted).is_dir():
+        tool_dir = wanted
+    elif tool == TARGET and (corpus / OLD_TOOL_DIR).is_dir():
+        tool_dir = OLD_TOOL_DIR
+    else:
+        tool_dir = wanted
     for kind in KINDS:
         folder = corpus / tool_dir / kind
         if not folder.is_dir():
             continue
         for path in sorted(folder.iterdir()):
-            skip = not path.is_file() or path.name.startswith(("README", "."))
+            skip = (
+                not path.is_file()
+                or path.name.startswith(("README", "."))
+                or path.name in NOT_INPUTS
+            )
             if not skip and path.stat().st_size <= MAX_INPUT:
                 found.append((f"{kind}/{path.name}", path.read_bytes()))
     return found

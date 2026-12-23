@@ -79,6 +79,22 @@ one_line_fallback() {
 	return 0
 }
 
+# True when the directory holds at least one real diff. The scan stops at
+# that first file, because it only decides real corpus versus one-line
+# fallback. A directory of only fallbacks is false. The later copy still
+# takes every caller seed.
+caller_has_real() {
+	dir=$1
+	[ -d "$dir" ] || return 1
+	for input in "$dir"/*; do
+		[ -f "$input" ] || continue
+		if ! one_line_fallback "$input"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
 # Union START with queue files. Keep every starting file. Refuse a shrink.
 publish_corpus() {
 	start=$1
@@ -93,14 +109,18 @@ publish_corpus() {
 	mkdir -p "$dest"
 	# Name each kept file by the sha256 of its bytes. Same bytes from two
 	# queues become one file. A starting hash is never dropped (#128).
+	# New names are staged, then copied in one cp -n. A hash already in
+	# dest or in the stage is skipped. Unrelated dest files stay.
 	hashes=$(mktemp)
+	stage=$(mktemp -d)
 	for input in "$start"/*; do
 		[ -f "$input" ] || continue
 		hash=$(sha256sum "$input" | cut -c1-64)
 		printf '%s\n' "$hash" >> "$hashes"
-		if [ ! -f "$dest/$hash" ]; then
-			cp -a "$input" "$dest/$hash"
+		if [ -f "$dest/$hash" ] || [ -f "$stage/$hash" ]; then
+			continue
 		fi
+		cp -a "$input" "$stage/$hash"
 	done
 	sort -u -o "$hashes" "$hashes"
 	for dir in "$queue/queue" "$queue"/*/queue; do
@@ -108,11 +128,17 @@ publish_corpus() {
 		for input in "$dir"/*; do
 			[ -f "$input" ] || continue
 			hash=$(sha256sum "$input" | cut -c1-64)
-			if [ ! -f "$dest/$hash" ]; then
-				cp -a "$input" "$dest/$hash"
+			if [ -f "$dest/$hash" ] || [ -f "$stage/$hash" ]; then
+				continue
 			fi
+			cp -a "$input" "$stage/$hash"
 		done
 	done
+	if [ -n "$(find "$stage" -maxdepth 1 -type f -print -quit)" ]; then
+		# GNU cp -n exits 0 when a name is already present (coreutils 9.4).
+		cp -an "$stage"/. "$dest"/
+	fi
+	rm -rf "$stage"
 	missing=0
 	if [ -s "$hashes" ]; then
 		while IFS= read -r hash; do
@@ -467,16 +493,11 @@ if [ "$found" -lt 1 ]; then
 	echo "missing seed diffs: $CORPUS" >&2
 	exit 2
 fi
-# Keep a real caller corpus. Skip a lone empty or one-line fallback.
+# Keep a real caller corpus. Skip a directory of only one-line fallbacks.
+# caller_has_real stops at the first real diff. The copy below still
+# takes every caller seed.
 if [ -d "$SEEDS" ] && [ "$SEEDS" != "$INPUTS" ] && [ "$SEEDS" != "$CORPUS" ]; then
-	real_n=0
-	for input in "$SEEDS"/*; do
-		[ -f "$input" ] || continue
-		if ! one_line_fallback "$input"; then
-			real_n=$((real_n + 1))
-		fi
-	done
-	if [ "$real_n" -gt 0 ]; then
+	if caller_has_real "$SEEDS"; then
 		for input in "$SEEDS"/*; do
 			[ -f "$input" ] || continue
 			base=$(basename "$input")

@@ -7,8 +7,10 @@
 #
 # The coverage-instrumented binary must already exist (the coverage image at
 # /opt/src/patch-2.8.1, or $PATCH_TREE). This script does not download or
-# configure GNU patch. Originals are staged from containers/gnu-patch-seeds/orig
-# the way gnu-patch-fuzz.sh does, and each input is restaged before the run.
+# configure GNU patch. Originals are staged once from
+# containers/gnu-patch-seeds/orig. GNU patch 2.8.1 --dry-run does not write
+# those files, so this replay does not restage them per input. A later mode
+# that applies for real should call fresh_work before that input.
 # Every exec is `patch --dry-run -p0` with a timeout (default 2 seconds,
 # override with REPLAY_TIMEOUT). stdin is the corpus file, same as AFL.
 # PATCH_BIN, if set, replaces $TREE/src/patch for those execs only (proof
@@ -86,12 +88,18 @@ fresh_work() {
 	cp -a "$ORIG/." "$WORK/"
 }
 
+# This replay always passes --dry-run, so the originals are staged once.
+# A mode that is not dry-run restages before each input.
+replay_mode=dry-run
+fresh_work
 ran=0
 hangs=0
 crashes=0
 for input in "$CORPUS"/*; do
 	[ -f "$input" ] || continue
-	fresh_work
+	if [ "$replay_mode" != dry-run ]; then
+		fresh_work
+	fi
 	set +e
 	(
 		cd "$WORK"

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from darkcomb.config import load_target
+from darkcomb.config import load_target, require_role, string_map, text_setting
 from darkcomb.crashes.triage import refuse_inside_repo
 from darkcomb.diff.compare import clustered_drafts, load_divergences
 from darkcomb.diff.corpus import (
@@ -22,6 +22,7 @@ from darkcomb.diff.corpus import (
     _write_divergences,
     corpus_plan,
     known_label,
+    mode_argv,
     seed_originals,
 )
 from darkcomb.diff.runner import run_planned
@@ -69,7 +70,12 @@ def shard_slice(paths: list[Path], count: int, index: int) -> list[Path]:
         raise TypeError("paths must be a list")
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise SystemExit("shard count must be a positive integer")
-    if isinstance(index, bool) or not isinstance(index, int) or index < 0 or index >= count:
+    if (
+        isinstance(index, bool)
+        or not isinstance(index, int)
+        or index < 0
+        or index >= count
+    ):
         raise SystemExit("shard index out of range")
     chosen: list[Path] = []
     for path in paths:
@@ -98,11 +104,16 @@ def compare_unseen(
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise SystemExit("jobs must be a positive integer")
     config = load_target(root, target)
+    require_role(config, "compare")
     gnu = gnu_binary or os.environ.get("DARKCOMB_GNU_BINARY") or config["gnu_binary"]
-    port = port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    port = (
+        port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    )
     limit = float(config["timeout_seconds"] if timeout is None else timeout)
-    originals = seed_originals(root)
+    originals = seed_originals(root, text_setting(config, "stage", "originals"))
     approved = load_divergences(root, target)
+    names = string_map(config, "known")
+    argv = mode_argv(config, mode)
     seen = load_ledger(ledger)
     pending: list[tuple[Path, bytes, str]] = []
     skipped = 0
@@ -116,7 +127,7 @@ def compare_unseen(
 
     def one(item: tuple[Path, bytes, str]) -> tuple[str, bytes, dict[str, Any]]:
         path, data, digest = item
-        plan = corpus_plan(path, originals, mode)
+        plan = corpus_plan(path, originals, mode, argv)
         case = run_planned(path.name, plan, gnu, port, limit, approved)
         return digest, data, case
 
@@ -128,7 +139,7 @@ def compare_unseen(
     fresh: list[tuple[dict[str, Any], bytes]] = []
     for digest, data, case in ran:
         seen.add(digest)
-        label = known_label(root, case["input"], data, case, approved)
+        label = known_label(root, target, case["input"], data, case, approved, names)
         if label is None and not case["agree"]:
             fresh.append((case, data))
     drafts = clustered_drafts(fresh)

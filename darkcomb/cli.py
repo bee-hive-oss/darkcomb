@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from darkcomb import repo_root
-from darkcomb.config import ConfigError, load_target
+from darkcomb.config import ConfigError, load_target, missing_engine_tables
 
 Register = Callable[[argparse._SubParsersAction], None]
 
@@ -47,12 +47,40 @@ def _cmd_targets_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_targets_check(args: argparse.Namespace) -> int:
+    """Read one settings file and report whether the engine tables are present.
+
+    This does not build or run the tool.
+    """
+    try:
+        config = load_target(repo_root(), args.name)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    missing = missing_engine_tables(config)
+    if missing:
+        print(
+            f"settings file is missing: {', '.join(missing)}",
+            file=sys.stderr,
+        )
+        return 1
+    roles = config.get("roles", {})
+    enabled = sorted(name for name, on in roles.items() if on)
+    print(f"{config['name']}: settings ok ({', '.join(enabled)})")
+    return 0
+
+
 def _register_builtin(subparsers: argparse._SubParsersAction) -> None:
     targets = subparsers.add_parser("targets", help="read a target config")
     nested = targets.add_subparsers(dest="targets_command", required=True)
     show = nested.add_parser("show", help="print one target as JSON")
     show.add_argument("name")
     show.set_defaults(func=_cmd_targets_show)
+    check = nested.add_parser(
+        "check", help="check one settings file without running it"
+    )
+    check.add_argument("name")
+    check.set_defaults(func=_cmd_targets_check)
 
 
 def build_parser() -> argparse.ArgumentParser:

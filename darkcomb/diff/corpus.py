@@ -1,15 +1,11 @@
-"""Read an AFL corpus the way the GNU patch fuzzer stages it.
+"""Read an AFL corpus the way the tool's settings file stages it.
 
-Each file is one patch on stdin. Originals come from
-``containers/gnu-patch-seeds/orig``, the same files ``gnu-patch-fuzz.sh``
-copies into the work directory. ``--dry-run`` matches the C fuzzer (#103).
-``--apply`` compares the files a real apply writes. Bee has not picked the
-night-run default. Dry-run is the stand-in until that decision, because it
-is what the fuzzer runs. The patch-rs pin is not moved here.
+Each file is one input on stdin. Originals come from the ``stage.originals``
+directory in ``targets/<tool>.toml``. ``--dry-run`` uses ``modes.compare_dry_run``.
+``--apply`` uses ``modes.compare_apply``. The port pin is not moved here.
 
-Known inputs are not written as new divergence drafts: issue 19 (the GNU
-hang bytes) and issue 75 (the approved dry-run bytes, or that file name in
-``targets/patch-divergences.toml``). Draft JSON uses the #106 triage fields
+Names in the settings file's ``[known]`` table are not written as new
+divergence drafts. Draft JSON uses the #106 triage fields
 (``fingerprint``, ``location``, ``failure_type``, ``title``, ``body``) plus
 a ``.repro`` file. Nothing is written inside this repo.
 """
@@ -23,17 +19,20 @@ from pathlib import Path
 from typing import Any
 
 from darkcomb import private_corpus
-from darkcomb.config import load_target
+from darkcomb.config import (
+    list_setting,
+    load_target,
+    repo_path,
+    require_role,
+    string_map,
+    text_setting,
+)
 from darkcomb.diff.compare import clustered_drafts, load_divergences
 from darkcomb.diff.runner import Plan, run_planned
 from darkcomb.findings.fingerprint import fingerprint
 
 _AFL_ID = re.compile(r"id:\d+")
 _HASH_NAME = re.compile(r"[0-9a-f]{64}")
-_KNOWN_FILES = {
-    "issue-19-hang.diff": "issue-19",
-    "issue-75-dry-run.diff": "issue-75",
-}
 
 
 def looks_like_corpus(folder: Path) -> bool:
@@ -46,11 +45,13 @@ def looks_like_corpus(folder: Path) -> bool:
     return False
 
 
-def seed_originals(root: Path) -> tuple[tuple[str, bytes], ...]:
-    """Originals staged beside the fuzzer's ``--dry-run -p0`` stdin."""
+def seed_originals(root: Path, relative: str) -> tuple[tuple[str, bytes], ...]:
+    """Originals staged beside the fuzzer's stdin, from the settings file."""
     if not isinstance(root, Path):
         raise TypeError("root must be a Path")
-    folder = root / "containers" / "gnu-patch-seeds" / "orig"
+    if not isinstance(relative, str) or relative == "":
+        raise SystemExit("settings file does not name stage.originals")
+    folder = repo_path(root, relative)
     if not folder.is_dir():
         raise SystemExit(f"missing seed originals: {folder}")
     found: list[tuple[str, bytes]] = []
@@ -66,27 +67,41 @@ def seed_originals(root: Path) -> tuple[tuple[str, bytes], ...]:
     return tuple(found)
 
 
-def corpus_plan(path: Path, originals: tuple[tuple[str, bytes], ...], mode: str) -> Plan:
-    """Stdin plan for one corpus file. ``mode`` is ``dry-run`` or ``apply``."""
+def mode_argv(config: dict[str, Any], mode: str) -> tuple[str, ...]:
+    """Argv for one corpus mode, from the settings file."""
     if mode == "dry-run":
-        args = ("--dry-run", "-p0")
+        key = "compare_dry_run"
     elif mode == "apply":
-        args = ("-p0",)
+        key = "compare_apply"
     else:
         raise SystemExit("mode must be dry-run or apply")
-    return Plan(args=args, stdin_path=path, seeds=originals)
+    return tuple(list_setting(config, "modes", key))
+
+
+def corpus_plan(
+    path: Path,
+    originals: tuple[tuple[str, bytes], ...],
+    mode: str,
+    args: tuple[str, ...],
+) -> Plan:
+    """Stdin plan for one corpus file. ``mode`` is ``dry-run`` or ``apply``."""
+    if mode not in {"dry-run", "apply"}:
+        raise SystemExit("mode must be dry-run or apply")
+    return Plan(args=tuple(args), stdin_path=path, seeds=originals)
 
 
 def known_label(
     root: Path,
+    target: str,
     name: str,
     data: bytes,
     case: dict[str, Any],
     approved: dict[str, str],
+    names: dict[str, str],
 ) -> str | None:
-    """Return ``issue-19`` or ``issue-75`` when this input must not be refiled."""
-    blobs = _known_bytes(root)
-    for filename, label in _KNOWN_FILES.items():
+    """Return the settings-file label when this input must not be refiled."""
+    blobs = _known_bytes(root, target, names)
+    for filename, label in names.items():
         blob = blobs.get(filename)
         if blob is not None and blob == data:
             return label
@@ -110,11 +125,16 @@ def run_corpus_dir(
     if not isinstance(folder, Path):
         raise TypeError("folder must be a Path")
     config = load_target(root, target)
+    require_role(config, "compare")
     gnu = gnu_binary or os.environ.get("DARKCOMB_GNU_BINARY") or config["gnu_binary"]
-    port = port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    port = (
+        port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    )
     limit = float(config["timeout_seconds"] if timeout is None else timeout)
-    originals = seed_originals(root)
+    originals = seed_originals(root, text_setting(config, "stage", "originals"))
     approved = load_divergences(root, target)
+    names = string_map(config, "known")
+    argv = mode_argv(config, mode)
     files = _input_files(folder)
     if not files:
         raise SystemExit(f"no inputs in {folder}")
@@ -124,9 +144,9 @@ def run_corpus_dir(
     matched = 0
     for path in files:
         data = path.read_bytes()
-        plan = corpus_plan(path, originals, mode)
+        plan = corpus_plan(path, originals, mode, argv)
         case = run_planned(path.name, plan, gnu, port, limit, approved)
-        label = known_label(root, path.name, data, case, approved)
+        label = known_label(root, target, path.name, data, case, approved, names)
         if label is not None:
             case["known"] = label
             known.append({"input": path.name, "case": label})
@@ -158,7 +178,11 @@ def _input_files(folder: Path) -> list[Path]:
         return []
     found: list[Path] = []
     for path in sorted(folder.iterdir()):
-        if path.is_file() and not path.name.endswith(".args") and path.name != "README.txt":
+        if (
+            path.is_file()
+            and not path.name.endswith(".args")
+            and path.name != "README.txt"
+        ):
             found.append(path)
         elif path.is_dir() and path.name == "queue":
             found.extend(
@@ -169,12 +193,13 @@ def _input_files(folder: Path) -> list[Path]:
     return found
 
 
-def _known_bytes(root: Path) -> dict[str, bytes]:
+def _known_bytes(root: Path, target: str, names: dict[str, str]) -> dict[str, bytes]:
     # Moved to the private corpus (darkcomb #123); the old public path is a fallback.
-    folder = root / "tests" / "inputs" / "patch"
+    folder = root / "tests" / "inputs" / target
+    private_inputs = Path("targets") / target / "inputs"
     found: dict[str, bytes] = {}
-    for name in _KNOWN_FILES:
-        path = private_corpus.locate(folder / name, *(private_corpus.INPUTS / name).parts)
+    for name in names:
+        path = private_corpus.locate(folder / name, *(private_inputs / name).parts)
         if path is not None:
             found[name] = path.read_bytes()
     return found
@@ -190,7 +215,7 @@ def _draft(case: dict[str, Any], data: bytes) -> dict[str, Any]:
         [
             "## Goal",
             "",
-            f"GNU patch and the port disagree on a corpus input ({fields}).",
+            f"The upstream tool and the port disagree on a corpus input ({fields}).",
             "Nothing is reported upstream from here.",
             "",
             "## Proof",

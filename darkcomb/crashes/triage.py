@@ -23,13 +23,16 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from darkcomb import private_corpus, repo_root
+from darkcomb.config import ConfigError, load_target, string_map
 from darkcomb.findings.fingerprint import empty_document, fingerprint, observe
 from darkcomb.guard import require_actions
 from darkcomb.shrink.shrink import shrink, shrink_report
 
 TARGET = "patch"
 TOOL_DIR = "targets/patch"  # shared layout in the private corpus (darkcomb #122)
-OLD_TOOL_DIR = "gnu-patch"  # read until the old paths are removed after the first passing run
+OLD_TOOL_DIR = (
+    "gnu-patch"  # read until the old paths are removed after the first passing run
+)
 KINDS = ("crashes", "hangs")
 TAG_LEN = 16
 MAX_INPUT = 1 << 20
@@ -166,8 +169,13 @@ def write_drafts(drafts: list[dict[str, Any]], folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     for draft in drafts:
         stem = draft["fingerprint"][:TAG_LEN]
-        meta = {key: draft[key] for key in ("fingerprint", "location", "failure_type", "title", "body")}
-        (folder / f"{stem}.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        meta = {
+            key: draft[key]
+            for key in ("fingerprint", "location", "failure_type", "title", "body")
+        }
+        (folder / f"{stem}.json").write_text(
+            json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+        )
         (folder / f"{stem}.repro").write_bytes(draft["repro"])
 
 
@@ -210,7 +218,9 @@ def shell_runner(template: str, timeout: int) -> Run:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.communicate()
                 return classify(0, "", True)
-        return classify(proc.returncode, out[:MAX_INPUT].decode("utf-8", "replace"), False)
+        return classify(
+            proc.returncode, out[:MAX_INPUT].decode("utf-8", "replace"), False
+        )
 
     return run
 
@@ -233,7 +243,9 @@ def run_triage(args) -> int:
     refuse_inside_repo(index_path)
     inputs = read_inputs(corpus, tool)
     index = load_index(index_path, tool)
-    drafts = triage(inputs, shell_runner(args.replay, args.timeout), index, max_calls=args.max_calls)
+    drafts = triage(
+        inputs, shell_runner(args.replay, args.timeout), index, max_calls=args.max_calls
+    )
     write_drafts(drafts, drafts_dir)
     save_index(index_path, index)
     memory.link_shared(corpus, tool, index)
@@ -245,7 +257,10 @@ def run_triage(args) -> int:
             [index_path, corpus / memory.SHARED_INDEX],
             f"crash memory for {tool} (darkcomb #125)",
         )
-        print(f"private corpus memory {'pushed' if pushed else 'unchanged'}", file=sys.stderr)
+        print(
+            f"private corpus memory {'pushed' if pushed else 'unchanged'}",
+            file=sys.stderr,
+        )
     pulled = sum(len(v) for v in lessons.values())
     print(
         f"crashes: {len(inputs)} inputs, {len(drafts)} new drafts, {pulled} shared files pulled in",
@@ -257,13 +272,32 @@ def run_triage(args) -> int:
 NOT_INPUTS = ("index.json",)  # the crash index lives in crashes/ (darkcomb #125)
 
 
-def read_inputs(corpus: Path, tool: str = TARGET) -> list[tuple[str, bytes]]:
+def legacy_tool_dir(tool: str) -> str:
+    """Old corpus folder from the settings file, else the patch fallback."""
+    try:
+        config = load_target(repo_root(), tool)
+    except ConfigError:
+        return OLD_TOOL_DIR if tool == TARGET else ""
+    triage = config.get("triage")
+    if type(triage) is not dict or "old_tool_dir" not in triage:
+        return OLD_TOOL_DIR if tool == TARGET else ""
+    value = triage["old_tool_dir"]
+    if type(value) is not str:
+        return ""
+    return value
+
+
+def read_inputs(
+    corpus: Path, tool: str = TARGET, old_dir: str | None = None
+) -> list[tuple[str, bytes]]:
     found: list[tuple[str, bytes]] = []
     wanted = f"targets/{tool}"
+    if old_dir is None:
+        old_dir = legacy_tool_dir(tool)
     if (corpus / wanted).is_dir():
         tool_dir = wanted
-    elif tool == TARGET and (corpus / OLD_TOOL_DIR).is_dir():
-        tool_dir = OLD_TOOL_DIR
+    elif old_dir and (corpus / old_dir).is_dir():
+        tool_dir = old_dir
     else:
         tool_dir = wanted
     for kind in KINDS:
@@ -318,12 +352,26 @@ def _known_hang(index: dict[str, Any], data: bytes, failure_type: str) -> bool:
     return _known(index, fingerprint(_hang_location(data), failure_type))
 
 
+def _known_hang_name() -> str:
+    """Filename of the known hang in the settings file, else the patch name."""
+    fallback = "issue-19-hang.diff"
+    try:
+        config = load_target(repo_root(), TARGET)
+    except ConfigError:
+        return fallback
+    for filename, label in string_map(config, "known").items():
+        if label == "issue-19":
+            return filename
+    return fallback
+
+
 def _issue_19_bytes() -> bytes | None:
     """The checked-in GNU hang. Compare already knows it; do not refile it."""
     # Moved to the private corpus (darkcomb #123); the old public path is a fallback.
+    name = _known_hang_name()
     path = private_corpus.locate(
-        repo_root() / "tests" / "inputs" / "patch" / "issue-19-hang.diff",
-        *(private_corpus.INPUTS / "issue-19-hang.diff").parts,
+        repo_root() / "tests" / "inputs" / "patch" / name,
+        *(private_corpus.INPUTS / name).parts,
     )
     if path is None:
         return None
@@ -348,7 +396,9 @@ def _top_frame(output: str) -> str:
 
 
 def _stack(output: str) -> str:
-    lines = [line.strip() for line in output.splitlines() if line.strip().startswith("#")]
+    lines = [
+        line.strip() for line in output.splitlines() if line.strip().startswith("#")
+    ]
     return "\n".join(lines[:8])
 
 
@@ -360,7 +410,9 @@ def refuse_inside_repo(path: Path) -> None:
         raise SystemExit(f"refusing to write crash details inside the repo: {path}")
 
 
-def _draft(fp: str, found: Outcome, small: bytes, report: dict[str, Any]) -> dict[str, Any]:
+def _draft(
+    fp: str, found: Outcome, small: bytes, report: dict[str, Any]
+) -> dict[str, Any]:
     tag = fp[:TAG_LEN]
     title = f"Fuzz {found.failure_type} at {found.location} [fp:{tag}]"
     return {
@@ -432,8 +484,10 @@ def _repro_block(data: bytes) -> list[str]:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         text = None
-    if text is not None and "```" not in text and all(
-        char in "\n\t" or char.isprintable() for char in text
+    if (
+        text is not None
+        and "```" not in text
+        and all(char in "\n\t" or char.isprintable() for char in text)
     ):
         return ["```", text.rstrip("\n"), "```"]
     return ["Bytes as hex:", "", "```", data.hex(), "```"]

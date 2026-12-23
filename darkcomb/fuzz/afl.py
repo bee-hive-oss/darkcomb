@@ -1,7 +1,8 @@
-"""AFL++ on a sanitizer build of GNU patch. The binary is fed like a person runs it.
+"""AFL++ on a sanitizer build of the tool named in its settings file.
 
 ``./check.sh`` only calls the pure helpers. The fuzz process itself runs on
-GitHub Actions, from ``containers/gnu-patch-fuzz.sh``.
+GitHub Actions. The script path and the baseline argv live in
+``targets/<tool>.toml``.
 """
 
 from __future__ import annotations
@@ -10,7 +11,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from darkcomb.config import load_target
+from darkcomb.config import (
+    ConfigError,
+    load_target,
+    repo_path,
+    require_role,
+    text_setting,
+)
 from darkcomb.guard import require_actions
 
 ENGINE = "afl"
@@ -18,17 +25,21 @@ ENGINE = "afl"
 
 def run(root: Path, target: str, args: Any) -> int:
     require_actions("fuzz")
-    if target != "patch":
-        raise SystemExit(f"unknown target: {target}")
-    config = load_target(root, target)
+    try:
+        config = load_target(root, target)
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+    require_role(config, "c_fuzz")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     seeds = resolve_seeds(args.seeds, bool(args.no_seeds), out / "seeds")
     minutes = chunk_minutes(args.minutes, config)
-    script = root / "containers" / "gnu-patch-fuzz.sh"
+    script = repo_path(root, text_setting(config, "source", "fuzz_script"))
     if not script.is_file():
         raise SystemExit(f"missing {script}")
-    completed = subprocess.run([str(script), str(out), str(seeds), str(minutes)], check=False)
+    completed = subprocess.run(
+        [str(script), str(out), str(seeds), str(minutes)], check=False
+    )
     return int(completed.returncode)
 
 
@@ -66,7 +77,9 @@ def write_empty_seed(folder: Path) -> Path:
     return folder
 
 
-def afl_command(binary: str, seeds: str, out: str, minutes: int, extra: list[str]) -> list[str]:
+def afl_command(
+    binary: str, seeds: str, out: str, minutes: int, extra: list[str]
+) -> list[str]:
     """The argv a person would run. Input is stdin, so there is no ``@@`` path."""
     if isinstance(minutes, bool) or not isinstance(minutes, int):
         raise TypeError("minutes must be an int")

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from darkcomb.config import load_target
+from darkcomb.config import load_target, require_role
 from darkcomb.diff.compare import (
     differences,
     divergence_signature,
@@ -83,8 +83,11 @@ def run_folder(
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise SystemExit("jobs must be a positive integer")
     config = load_target(root, target)
+    require_role(config, "compare")
     gnu = gnu_binary or os.environ.get("DARKCOMB_GNU_BINARY") or config["gnu_binary"]
-    port = port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    port = (
+        port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
+    )
     limit = float(config["timeout_seconds"] if timeout is None else timeout)
     _require_binary(gnu)
     _require_binary(port)
@@ -93,9 +96,7 @@ def run_folder(
         raise SystemExit(f"no inputs in {inputs}")
     approved = load_divergences(root, target)
     if jobs == 1:
-        cases = [
-            _run_case(path, config, gnu, port, limit, approved) for path in files
-        ]
+        cases = [_run_case(path, config, gnu, port, limit, approved) for path in files]
     else:
         cases = _run_cases_parallel(files, config, gnu, port, limit, approved, jobs)
     return {"schema": "darkcomb.diff.v1", "target": target, "cases": cases}
@@ -154,7 +155,9 @@ def _run_case(
     timeout: float,
     approved: dict[str, str],
 ) -> dict[str, Any]:
-    return run_planned(path.name, plan_input(path, config), gnu, port, timeout, approved)
+    return run_planned(
+        path.name, plan_input(path, config), gnu, port, timeout, approved
+    )
 
 
 def _run_binary(binary: str, plan: Plan, timeout: float) -> dict[str, Any]:
@@ -308,5 +311,3 @@ def _require_binary(path: str) -> None:
     binary = Path(path)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit(f"binary is missing or not executable: {path}")
-
-

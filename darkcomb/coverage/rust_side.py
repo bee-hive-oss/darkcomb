@@ -1,8 +1,8 @@
-"""Coverage map for patch-rs: cargo llvm-cov, GNU suite only.
+"""Coverage map for the Rust port named in the tool's settings file.
 
 Stable rustc 1.100 rejects ``-Z coverage-options=branch``, so branch
-coverage is collected with nightly. The scoreboard row is still the
-pinned patch-rs commit, recorded in the summary.
+coverage is collected with nightly. The repo, pin, and scoreboard row
+come from ``targets/<tool>.toml``.
 """
 
 from __future__ import annotations
@@ -13,6 +13,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from darkcomb.config import (
+    float_setting,
+    load_target_or_exit,
+    require_role,
+    text_setting,
+)
 from darkcomb.coverage.shape import (
     close_to,
     make_spot,
@@ -23,25 +29,38 @@ from darkcomb.coverage.shape import (
 )
 
 SIDE = "rust"
-PIN = "b7c3311f406a54b65c8eb95c48916f5902f84374"
+# Defaults for the gap helper the suite calls without a settings file.
 SCOREBOARD_LINES = 80.8
 SCOREBOARD_BRANCHES = 68.4
-MIRROR = "/work/patch-rs.git"
 
 
 def run(root: Path, target: str) -> int:
-    if target != "patch":
-        raise SystemExit(f"unknown target: {target}")
+    config = load_target_or_exit(root, target)
+    require_role(config, "coverage")
+    pin = text_setting(config, "port", "commit")
+    scoreboard_lines = float_setting(config, "scoreboard", "rust_lines")
+    scoreboard_branches = float_setting(config, "scoreboard", "rust_branches")
     preset = os.environ.get("DARKCOMB_LLVM_COV_JSON", "")
     meta: dict[str, Any] = {}
     if preset:
         data = json.loads(Path(preset).read_text(encoding="utf-8"))
-        commit = os.environ.get("DARKCOMB_PATCH_RS_COMMIT", PIN)
+        commit = os.environ.get("DARKCOMB_PATCH_RS_COMMIT", pin)
         meta["suite"] = os.environ.get("DARKCOMB_PATCH_RS_SUITE", "")
         meta["repo"] = os.environ.get("DARKCOMB_PATCH_RS", "")
     else:
-        repo = _ensure_repo()
-        produced = _produce(repo)
+        repo = _ensure_repo(
+            mirror=text_setting(config, "port", "mirror"),
+            pin=pin,
+            checkout=text_setting(config, "port", "checkout"),
+        )
+        produced = _produce(
+            repo,
+            binary_name=text_setting(config, "port", "binary_name"),
+            suite_script=str(config["test_suite"]),
+            suite_env=text_setting(config, "port", "suite_env"),
+            coverage_out=text_setting(config, "port", "coverage_out"),
+            workdir=text_setting(config, "port", "workdir"),
+        )
         data = json.loads(Path(produced["json"]).read_text(encoding="utf-8"))
         commit = produced["commit"]
         meta = produced
@@ -63,14 +82,16 @@ def run(root: Path, target: str) -> int:
         commit=commit,
         rustc=str(meta.get("rustc", "")),
         suite=str(meta.get("suite", "")),
+        scoreboard_lines=scoreboard_lines,
+        scoreboard_branches=scoreboard_branches,
     )
     results = root / "results" / target
     write_json(results / "rust-dark-spots.json", spot_document(target, SIDE, spots))
     extra = {
-        "patch_rs_commit": commit,
+        text_setting(config, "port", "commit_field"): commit,
         "tool": meta.get("tool") or "cargo-llvm-cov",
         "rustc": meta.get("rustc") or "",
-        "suite": "GNU patch test suite only",
+        "suite": text_setting(config, "port", "suite"),
         "gnu_suite_result": meta.get("suite") or "",
         "profile": "dev",
         "runner": "host",
@@ -87,8 +108,8 @@ def run(root: Path, target: str) -> int:
         lines_found=lines_found,
         branches_hit=branches_hit,
         branches_found=branches_found,
-        scoreboard_lines=SCOREBOARD_LINES,
-        scoreboard_branches=SCOREBOARD_BRANCHES,
+        scoreboard_lines=scoreboard_lines,
+        scoreboard_branches=scoreboard_branches,
         dark_spots=len(spots),
         extra=extra,
         gap=gap,
@@ -96,7 +117,9 @@ def run(root: Path, target: str) -> int:
     if document["matches_scoreboard"]:
         document["gap"] = None
     elif not document["gap"]:
-        raise SystemExit("coverage does not match the scoreboard and no gap was recorded")
+        raise SystemExit(
+            "coverage does not match the scoreboard and no gap was recorded"
+        )
     write_json(results / "rust-coverage-summary.json", document)
     print(
         f"rust coverage: lines {document['lines']['percent']}% "
@@ -149,7 +172,8 @@ def parse_llvm_cov(
         branch_summary = (entry.get("summary") or {}).get("branches") or {}
         if branch_summary and (
             len(arms) != int(branch_summary.get("count") or 0)
-            or sum(1 for _line, count in arms if count > 0) != int(branch_summary.get("covered") or 0)
+            or sum(1 for _line, count in arms if count > 0)
+            != int(branch_summary.get("covered") or 0)
         ):
             raise SystemExit(
                 f"branch walk does not match llvm-cov summary for {file_name}"
@@ -199,7 +223,9 @@ def parse_llvm_cov(
 
 def _tool_version(command: list[str]) -> str:
     try:
-        return subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL).strip()
+        return subprocess.check_output(
+            command, text=True, stderr=subprocess.DEVNULL
+        ).strip()
     except (OSError, subprocess.CalledProcessError):
         return ""
 
@@ -284,13 +310,19 @@ def _branch_arms(branches: list) -> list[tuple[int, int]]:
     return arms
 
 
-def _functions(entry: dict, functions: list, raw_name: str) -> list[tuple[int, int, str]]:
+def _functions(
+    entry: dict, functions: list, raw_name: str
+) -> list[tuple[int, int, str]]:
     named = entry.get("functions")
     source = named if isinstance(named, list) and named else functions
     found: list[tuple[int, int, str]] = []
     for function in source:
         filenames = function.get("filenames") or []
-        if filenames and raw_name not in filenames and not any(raw_name.endswith(name) for name in filenames):
+        if (
+            filenames
+            and raw_name not in filenames
+            and not any(raw_name.endswith(name) for name in filenames)
+        ):
             continue
         label = demangle_rust(str(function.get("name") or ""))
         for region in function.get("regions") or []:
@@ -305,7 +337,11 @@ def _functions(entry: dict, functions: list, raw_name: str) -> list[tuple[int, i
 
 
 def _function_at(functions: list[tuple[int, int, str]], line: int) -> str:
-    matches = [(end - start, start, label) for start, end, label in functions if start <= line <= end]
+    matches = [
+        (end - start, start, label)
+        for start, end, label in functions
+        if start <= line <= end
+    ]
     if not matches:
         return ""
     matches.sort()
@@ -392,23 +428,29 @@ def _gap(
     commit: str,
     rustc: str,
     suite: str,
+    scoreboard_lines: float = SCOREBOARD_LINES,
+    scoreboard_branches: float = SCOREBOARD_BRANCHES,
 ) -> str:
     lines_pct = percent(lines_hit, lines_found)
     branches_pct = percent(branches_hit, branches_found)
-    if close_to(lines_pct, SCOREBOARD_LINES) and close_to(branches_pct, SCOREBOARD_BRANCHES):
+    if close_to(lines_pct, scoreboard_lines) and close_to(
+        branches_pct, scoreboard_branches
+    ):
         return ""
-    line_delta = abs(lines_pct - SCOREBOARD_LINES)
-    branch_delta = abs(branches_pct - SCOREBOARD_BRANCHES)
+    line_delta = abs(lines_pct - scoreboard_lines)
+    branch_delta = abs(branches_pct - scoreboard_branches)
     compiler = rustc or "nightly rustc"
     suite_text = suite or "the GNU patch test suite"
+    short = commit[:7]
     return (
         f"This run measured {lines_pct}% lines ({lines_hit} of {lines_found}) and "
         f"{branches_pct}% branches ({branches_hit} of {branches_found}) with "
         f"cargo llvm-cov on patch-rs {commit} "
         f"({suite_text}; GNU suite only, not cargo test). "
         "These percentages are llvm-cov's own summary. "
-        "patch-rs SCOREBOARD.md quotes 80.8% lines and 68.4% branches for "
-        "commit b7c3311, from that repo's GitHub coverage run on Rust 1.100.0. "
+        f"patch-rs SCOREBOARD.md quotes {scoreboard_lines}% lines and "
+        f"{scoreboard_branches}% branches for "
+        f"commit {short}, from that repo's GitHub coverage run on Rust 1.100.0. "
         f"Branch coverage needs nightly rustc (-Z coverage-options=branch); "
         f"stable Rust 1.100 rejects that flag. This run used {compiler}. "
         f"Lines differ by {line_delta:.1f} points and branches by {branch_delta:.1f} points. "
@@ -416,18 +458,30 @@ def _gap(
     )
 
 
-def _ensure_repo() -> Path:
-    repo = Path(os.environ.get("DARKCOMB_PATCH_RS", "/tmp/darkcomb-src/patch-rs"))
+def _ensure_repo(*, mirror: str, pin: str, checkout: str) -> Path:
+    repo = Path(os.environ.get("DARKCOMB_PATCH_RS", checkout))
     if not (repo / "Cargo.toml").is_file():
         repo.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", MIRROR, str(repo)], check=True)
-    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    if head != PIN:
-        subprocess.run(["git", "-C", str(repo), "checkout", "--detach", PIN], check=True)
+        subprocess.run(["git", "clone", mirror, str(repo)], check=True)
+    head = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    if head != pin:
+        subprocess.run(
+            ["git", "-C", str(repo), "checkout", "--detach", pin], check=True
+        )
     return repo
 
 
-def _produce(repo: Path) -> dict[str, Any]:
+def _produce(
+    repo: Path,
+    *,
+    binary_name: str,
+    suite_script: str,
+    suite_env: str,
+    coverage_out: str,
+    workdir: str,
+) -> dict[str, Any]:
     env = os.environ.copy()
     cargo_bin = str(Path.home() / ".cargo" / "bin")
     env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
@@ -454,17 +508,17 @@ def _produce(repo: Path) -> dict[str, Any]:
             continue
         key, _, raw_value = stripped[len("export ") :].partition("=")
         env[key] = raw_value.strip().strip("'").strip('"')
-    print("building instrumented patch-rs", flush=True)
+    print(f"building instrumented {workdir}", flush=True)
     subprocess.run(["cargo", "+nightly", "build"], cwd=repo, check=True, env=env)
-    binary = _binary(repo, env)
-    print(f"running GNU suite with {binary}", flush=True)
+    binary = _binary(repo, env, binary_name)
+    print(f"running test suite with {binary}", flush=True)
     suite = subprocess.run(
-        ["tests/run_gnu_testsuite.sh"],
+        [suite_script],
         cwd=repo,
         check=False,
         text=True,
         capture_output=True,
-        env={**env, "PATCH": str(binary)},
+        env={**env, suite_env: str(binary)},
     )
     suite_line = ""
     for line in reversed(suite.stdout.splitlines()):
@@ -472,7 +526,7 @@ def _produce(repo: Path) -> dict[str, Any]:
             suite_line = line.strip()
             break
     print(f"gnu suite {suite_line or suite.returncode}", flush=True)
-    output = Path(os.environ.get("DARKCOMB_LLVM_COV_OUT", "/tmp/darkcomb-src/rust-cov.json"))
+    output = Path(os.environ.get("DARKCOMB_LLVM_COV_OUT", coverage_out))
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -489,9 +543,15 @@ def _produce(repo: Path) -> dict[str, Any]:
         check=True,
         env=env,
     )
-    rustc = subprocess.check_output(["rustc", "+nightly", "--version"], text=True, env=env).strip()
-    tool = subprocess.check_output(["cargo", "llvm-cov", "--version"], text=True, env=env).strip()
-    commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    rustc = subprocess.check_output(
+        ["rustc", "+nightly", "--version"], text=True, env=env
+    ).strip()
+    tool = subprocess.check_output(
+        ["cargo", "llvm-cov", "--version"], text=True, env=env
+    ).strip()
+    commit = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
     return {
         "json": str(output),
         "commit": commit,
@@ -503,13 +563,13 @@ def _produce(repo: Path) -> dict[str, Any]:
     }
 
 
-def _binary(repo: Path, env: dict[str, str]) -> Path:
+def _binary(repo: Path, env: dict[str, str], binary_name: str) -> Path:
     roots = [repo / "target"]
     target_dir = env.get("CARGO_LLVM_COV_TARGET_DIR", "")
     if target_dir:
         roots.insert(0, Path(target_dir))
     for root in roots:
-        candidate = root / "debug" / "patch"
+        candidate = root / "debug" / binary_name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
-    raise SystemExit("instrumented patch binary not found")
+    raise SystemExit(f"instrumented {binary_name} binary not found")

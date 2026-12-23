@@ -20,3 +20,66 @@ directed = false # AFLGo style steering, later
 
 [run]
 chunk_minutes = 60 # any size, under the 6 hour job cap
+
+# C source and the builds darkcomb already runs for patch.
+[source]
+url = "https://ftpmirror.gnu.org/gnu/patch/patch-2.8.1.tar.gz"
+checksum = "0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff"
+upstream_name = "GNU patch"
+build = "containers/Containerfile.gnu-patch"
+fuzz_build = "containers/Containerfile.gnu-patch-fuzz"
+coverage_build = "containers/Containerfile.gnu-patch"
+fuzz_script = "containers/gnu-patch-fuzz.sh"
+libfuzzer_script = "containers/gnu-patch-libfuzzer.sh"
+coverage_script = "containers/gnu-patch-coverage.sh"
+coverage_image = "localhost/darkcomb-gnu-patch:2.8.1"
+source_filter = "src/*.c (headers, gnulib, and system includes excluded)"
+
+# Rust port. The pin is the coverage commit. Do not move it here.
+[port]
+repo = "/work/patch-rs.git"
+mirror = "/work/patch-rs.git"
+commit = "b7c3311f406a54b65c8eb95c48916f5902f84374"
+checkout = "/tmp/darkcomb-src/patch-rs"
+workdir = "patch-rs"
+binary_name = "patch"
+build = "cargo build --release"
+fuzz_build = "cargo +nightly fuzz run"
+coverage_build = "cargo +nightly llvm-cov"
+coverage_out = "/tmp/darkcomb-src/rust-cov.json"
+suite = "GNU patch test suite only"
+suite_env = "PATCH"
+commit_field = "patch_rs_commit"
+draft_paths = ["src/apply.rs"]
+
+[roles]
+c_fuzz = true
+rust_fuzz = true
+compare = true
+coverage = true
+
+[stage]
+originals = "containers/gnu-patch-seeds/orig"
+seeds = "containers/gnu-patch-seeds"
+regressions = "tests/inputs/patch"
+locked = "results/patch/locked"
+
+# Fuzz baseline is dry-run. Compare uses the same argv, or a real apply.
+[modes]
+fuzz = ["--dry-run", "-p0"]
+compare_dry_run = ["--dry-run", "-p0"]
+compare_apply = ["-p0"]
+
+[scoreboard]
+c_lines = 76.4
+c_branches = 65.3
+rust_lines = 80.8
+rust_branches = 68.4
+
+[triage]
+tool_dir = "targets/patch"
+old_tool_dir = "gnu-patch"
+
+[known]
+"issue-19-hang.diff" = "issue-19"
+"issue-75-dry-run.diff" = "issue-75"

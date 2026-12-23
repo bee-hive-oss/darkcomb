@@ -1,10 +1,9 @@
-"""Run the existing differential harness on the GNU patch fuzz corpus.
+"""Run the differential harness on the fuzz corpus named in the settings file.
 
-Locked cases under ``results/patch/locked`` choose the inputs when any
-exist. Until they do, the checked-in seeds under
-``containers/gnu-patch-seeds`` are the corpus. Original files are staged
-with the existing ``.args`` planner. A port bug is copied under
-``tests/inputs/patch`` and a draft ticket is rendered. Nothing is filed
+Locked cases under ``stage.locked`` choose the inputs when any exist.
+Until they do, the seeds under ``stage.seeds`` are the corpus. Original
+files are staged with the existing ``.args`` planner. A port bug is copied
+under ``stage.regressions`` and a draft ticket is rendered. Nothing is filed
 or sent.
 
 ``python3 -m darkcomb.diff.fuzz`` is the entry. It refuses to launch the
@@ -22,44 +21,49 @@ from pathlib import Path
 from typing import Any
 
 from darkcomb import repo_root
+from darkcomb.config import list_setting, load_target, repo_path, text_setting
 from darkcomb.diff.runner import run_folder
 from darkcomb.draft_port.port_ticket import render
 from darkcomb.guard import require_actions
 
-SEEDS = Path("containers/gnu-patch-seeds")
-LOCKED = Path("results/patch/locked")
-REGRESSIONS = Path("tests/inputs/patch")
-_DRAFT_ALLOWED = ["src/apply.rs"]
+
+def _settings(root: Path, target: str) -> dict[str, Any]:
+    return load_target(root, target)
 
 
-def corpus_files(root: Path) -> list[Path]:
+def corpus_files(root: Path, target: str = "patch") -> list[Path]:
     """Seed diffs to run. A locked case name wins when any lock is present."""
     if not isinstance(root, Path):
         raise TypeError("root must be a Path")
-    seeds = root / SEEDS
+    config = _settings(root, target)
+    seeds = repo_path(root, text_setting(config, "stage", "seeds"))
+    locked = repo_path(root, text_setting(config, "stage", "locked"))
     if not seeds.is_dir():
         raise SystemExit(f"missing seed corpus: {seeds}")
-    chosen = [seeds / name for name in _locked_names(root / LOCKED)]
+    chosen = [seeds / name for name in _locked_names(locked)]
     chosen = [path for path in chosen if path.is_file()]
     if chosen:
         return chosen
     return _top_files(seeds)
 
 
-def stage_corpus(root: Path, dest: Path) -> list[Path]:
+def stage_corpus(root: Path, dest: Path, target: str = "patch") -> list[Path]:
     """Copy the corpus into ``dest`` and write one ``.args`` sidecar per diff."""
     if not isinstance(root, Path) or not isinstance(dest, Path):
         raise TypeError("root and dest must be Paths")
+    config = _settings(root, target)
     dest.mkdir(parents=True, exist_ok=True)
-    originals = _originals(root / SEEDS / "orig")
+    originals = _originals(repo_path(root, text_setting(config, "stage", "originals")))
+    args = list_setting(config, "modes", "compare_apply")
     staged: list[Path] = []
-    for src in corpus_files(root):
-        target = dest / src.name
-        target.write_bytes(src.read_bytes())
-        _write_sidecar(target, originals)
-        staged.append(target)
+    for src in corpus_files(root, target):
+        copied = dest / src.name
+        copied.write_bytes(src.read_bytes())
+        _write_sidecar(copied, originals, args)
+        staged.append(copied)
     if not staged:
-        raise SystemExit(f"corpus has no files: {root / SEEDS}")
+        seeds = repo_path(root, text_setting(config, "stage", "seeds"))
+        raise SystemExit(f"corpus has no files: {seeds}")
     return staged
 
 
@@ -69,6 +73,10 @@ def record_port_bug(
     *,
     label: str,
     differences: list[str],
+    allowed: list[str],
+    tool: str,
+    target_name: str,
+    regressions: str,
 ) -> str | None:
     """Copy a port-bug input into ``inputs_dir`` and return draft ticket text.
 
@@ -92,10 +100,10 @@ def record_port_bug(
     if sidecar.is_file():
         dest.with_suffix(".args").write_bytes(sidecar.read_bytes())
     finding = {
-        "summary": _summary(dest.name, differences),
-        "reproducer": _reproducer(source),
+        "summary": _summary(dest.name, differences, tool),
+        "reproducer": _reproducer(source, target_name, regressions),
     }
-    return render(finding, list(_DRAFT_ALLOWED), None)
+    return render(finding, list(allowed), None)
 
 
 def run_corpus(root: Path, target: str = "patch") -> dict[str, Any]:
@@ -107,8 +115,11 @@ def run_corpus(root: Path, target: str = "patch") -> dict[str, Any]:
     require_actions("diff-run")
     work = Path(tempfile.mkdtemp(prefix="darkcomb-corpus-"))
     try:
-        staged = stage_corpus(root, work)
+        staged = stage_corpus(root, work, target)
         report = run_folder(root, target, work)
+        config = _settings(root, target)
+        regressions = repo_path(root, text_setting(config, "stage", "regressions"))
+        allowed = list_setting(config, "port", "draft_paths")
         by_name = {path.name: path for path in staged}
         drafts: list[dict[str, str]] = []
         for case in report["cases"]:
@@ -116,10 +127,14 @@ def run_corpus(root: Path, target: str = "patch") -> dict[str, Any]:
             if src is None:
                 continue
             text = record_port_bug(
-                root / REGRESSIONS,
+                regressions,
                 src,
                 label=case["class"],
                 differences=case["differences"],
+                allowed=allowed,
+                tool=text_setting(config, "source", "upstream_name"),
+                target_name=str(config["name"]),
+                regressions=text_setting(config, "stage", "regressions"),
             )
             if text is not None:
                 drafts.append({"input": case["input"], "draft": text})
@@ -168,8 +183,9 @@ def _originals(folder: Path) -> dict[str, bytes]:
     return found
 
 
-def _write_sidecar(diff: Path, originals: dict[str, bytes]) -> None:
-    lines = ['args = ["-p0"]', "stdin = true", ""]
+def _write_sidecar(diff: Path, originals: dict[str, bytes], args: list[str]) -> None:
+    rendered = ", ".join(_toml_string(part.encode("utf-8")) for part in args)
+    lines = [f"args = [{rendered}]", "stdin = true", ""]
     if originals:
         lines.append("[seed]")
         for name in sorted(originals):
@@ -205,14 +221,14 @@ def _unique_dest(folder: Path, source: Path) -> Path:
     return folder / f"fuzz-{source.stem}-{digest}{source.suffix}"
 
 
-def _summary(name: str, fields: list[str]) -> str:
+def _summary(name: str, fields: list[str], tool: str) -> str:
     shown = ", ".join(str(item) for item in fields) or "output"
-    return _ascii_dashes(f"{name} does not match GNU patch ({shown}).")
+    return _ascii_dashes(f"{name} does not match {tool} ({shown}).")
 
 
-def _reproducer(source: Path) -> str:
+def _reproducer(source: Path, target_name: str, regressions: str) -> str:
     data = source.read_bytes()
-    command = f"darkcomb diff patch {REGRESSIONS.as_posix()}"
+    command = f"darkcomb diff {target_name} {regressions}"
     if len(data) > 2000:
         return command
     try:

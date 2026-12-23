@@ -1,4 +1,8 @@
-"""Coverage map for GNU patch: gcov and lcov, no network after the tarball."""
+"""Coverage map for the C tool named in its settings file: gcov and lcov.
+
+The script, image, checksum, and scoreboard figures come from
+``targets/<tool>.toml``. No network after the tarball is already local.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from darkcomb.config import (
+    float_setting,
+    load_target_or_exit,
+    repo_path,
+    require_role,
+    text_setting,
+)
 from darkcomb.coverage.shape import (
     close_to,
     merge_counts,
@@ -28,40 +39,70 @@ SOURCE_FILTER = "src/*.c (headers, gnulib, and system includes excluded)"
 
 
 def run(root: Path, target: str) -> int:
-    if target != "patch":
-        raise SystemExit(f"unknown target: {target}")
-    script = root / "containers" / "gnu-patch-coverage.sh"
+    config = load_target_or_exit(root, target)
+    require_role(config, "coverage")
+    script = repo_path(root, text_setting(config, "source", "coverage_script"))
     if not script.is_file():
         raise SystemExit(f"missing {script}")
-    raw = Path(os.environ.get("DARKCOMB_GCOV_DIR", "")) if os.environ.get("DARKCOMB_GCOV_DIR") else None
+    gnu_version = str(config["gnu_version"])
+    tarball_sha256 = text_setting(config, "source", "checksum")
+    source_filter = text_setting(config, "source", "source_filter")
+    scoreboard_lines = float_setting(config, "scoreboard", "c_lines")
+    scoreboard_branches = float_setting(config, "scoreboard", "c_branches")
+    image = text_setting(config, "source", "coverage_image")
+    container = repo_path(root, text_setting(config, "source", "coverage_build"))
+    raw = (
+        Path(os.environ.get("DARKCOMB_GCOV_DIR", ""))
+        if os.environ.get("DARKCOMB_GCOV_DIR")
+        else None
+    )
     owned = raw is None
     if raw is None:
         raw = Path(subprocess.check_output(["mktemp", "-d"], text=True).strip())
     try:
         if owned:
-            _produce(root, script, raw)
+            _produce(script, raw, image, container)
         spots, counts = read_gcov_dir(raw, keep=_program_c)
         spots = [_with_src_prefix(spot) for spot in spots]
-        summary_text = (raw / "lcov-summary.txt").read_text(encoding="utf-8") if (raw / "lcov-summary.txt").is_file() else ""
+        summary_text = (
+            (raw / "lcov-summary.txt").read_text(encoding="utf-8")
+            if (raw / "lcov-summary.txt").is_file()
+            else ""
+        )
         lcov_lines, lcov_branches = _parse_lcov_summary(summary_text)
         lines_hit = counts["lines_hit"]
         lines_found = counts["lines_found"]
         branches_hit = counts["branches_hit"]
         branches_found = counts["branches_found"]
-        gap = _gap(lines_hit, lines_found, branches_hit, branches_found, summary_text)
+        gap = _gap(
+            lines_hit,
+            lines_found,
+            branches_hit,
+            branches_found,
+            summary_text,
+            scoreboard_lines=scoreboard_lines,
+            scoreboard_branches=scoreboard_branches,
+            gnu_version=gnu_version,
+            tarball_sha256=tarball_sha256,
+            source_filter=source_filter,
+        )
         results = root / "results" / target
         write_json(results / "c-dark-spots.json", spot_document(target, SIDE, spots))
         extra = {
-            "gnu_version": GNU_VERSION,
-            "tarball_sha256": TARBALL_SHA256,
-            "source_filter": SOURCE_FILTER,
+            "gnu_version": gnu_version,
+            "tarball_sha256": tarball_sha256,
+            "source_filter": source_filter,
             "tool": "gcov+lcov" if summary_text else "gcov",
             "lcov_unfiltered": _lcov_extra(lcov_lines, lcov_branches),
-            "runner": (raw / "runner.txt").read_text(encoding="utf-8").strip() if (raw / "runner.txt").is_file() else "host",
+            "runner": (raw / "runner.txt").read_text(encoding="utf-8").strip()
+            if (raw / "runner.txt").is_file()
+            else "host",
         }
         status = raw / "make-check-status.txt"
         if status.is_file():
-            extra["make_check_exit"] = int(status.read_text(encoding="utf-8").strip() or "0")
+            extra["make_check_exit"] = int(
+                status.read_text(encoding="utf-8").strip() or "0"
+            )
         document = summary_document(
             target=target,
             side=SIDE,
@@ -69,8 +110,8 @@ def run(root: Path, target: str) -> int:
             lines_found=lines_found,
             branches_hit=branches_hit,
             branches_found=branches_found,
-            scoreboard_lines=SCOREBOARD_LINES,
-            scoreboard_branches=SCOREBOARD_BRANCHES,
+            scoreboard_lines=scoreboard_lines,
+            scoreboard_branches=scoreboard_branches,
             dark_spots=len(spots),
             extra=extra,
             gap=gap,
@@ -78,7 +119,9 @@ def run(root: Path, target: str) -> int:
         if document["matches_scoreboard"]:
             document["gap"] = None
         elif not document["gap"]:
-            raise SystemExit("coverage does not match the scoreboard and no gap was recorded")
+            raise SystemExit(
+                "coverage does not match the scoreboard and no gap was recorded"
+            )
         write_json(results / "c-coverage-summary.json", document)
         print(
             f"c coverage: lines {document['lines']['percent']}% "
@@ -112,7 +155,9 @@ def _with_src_prefix(spot: dict) -> dict:
 def read_gcov_dir(directory: Path, keep=None) -> tuple[list[dict], dict[str, int]]:
     spots: list[dict] = []
     parts: list[dict[str, int]] = []
-    paths = sorted(directory.glob("*.gcov.json")) + sorted(directory.glob("*.gcov.json.gz"))
+    paths = sorted(directory.glob("*.gcov.json")) + sorted(
+        directory.glob("*.gcov.json.gz")
+    )
     if not paths:
         raise SystemExit(f"no gcov json in {directory}")
     for path in paths:
@@ -141,22 +186,40 @@ def _lcov_extra(lines, branches) -> dict | None:
     return extra
 
 
-def _produce(root: Path, script: Path, raw: Path) -> None:
-    image = "localhost/darkcomb-gnu-patch:2.8.1"
-    container = root / "containers" / "Containerfile.gnu-patch"
-    if shutil.which("podman") and container.is_file() and os.environ.get("DARKCOMB_COVERAGE_HOST") != "1":
+def _produce(script: Path, raw: Path, image: str, container: Path) -> None:
+    mounted = "/" + script.name
+    if (
+        shutil.which("podman")
+        and container.is_file()
+        and os.environ.get("DARKCOMB_COVERAGE_HOST") != "1"
+    ):
         built = subprocess.run(
-            ["podman", "build", "--network=host", "-t", image, "-f", str(container), str(root / "containers")],
+            [
+                "podman",
+                "build",
+                "--network=host",
+                "-t",
+                image,
+                "-f",
+                str(container),
+                str(container.parent),
+            ],
             check=False,
         )
         if built.returncode == 0:
             ran = subprocess.run(
                 [
-                    "podman", "run", "--rm", "--network=none",
-                    "-v", f"{raw}:/out:rw",
-                    "-v", f"{script}:/gnu-patch-coverage.sh:ro",
+                    "podman",
+                    "run",
+                    "--rm",
+                    "--network=none",
+                    "-v",
+                    f"{raw}:/out:rw",
+                    "-v",
+                    f"{script}:{mounted}:ro",
                     image,
-                    "/gnu-patch-coverage.sh", "/out",
+                    mounted,
+                    "/out",
                 ],
                 check=False,
             )
@@ -170,7 +233,9 @@ def _produce(root: Path, script: Path, raw: Path) -> None:
     (raw / "runner.txt").write_text("host\n", encoding="utf-8")
 
 
-def _parse_lcov_summary(text: str) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+def _parse_lcov_summary(
+    text: str,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
     lines = _pair(text, "lines")
     branches = _pair(text, "branches")
     return lines, branches
@@ -191,20 +256,35 @@ def _pair(text: str, label: str) -> tuple[int, int] | None:
     return None
 
 
-def _gap(lines_hit: int, lines_found: int, branches_hit: int, branches_found: int, lcov_text: str) -> str:
+def _gap(
+    lines_hit: int,
+    lines_found: int,
+    branches_hit: int,
+    branches_found: int,
+    lcov_text: str,
+    *,
+    scoreboard_lines: float = SCOREBOARD_LINES,
+    scoreboard_branches: float = SCOREBOARD_BRANCHES,
+    gnu_version: str = GNU_VERSION,
+    tarball_sha256: str = TARBALL_SHA256,
+    source_filter: str = SOURCE_FILTER,
+) -> str:
     lines_pct = percent(lines_hit, lines_found)
     branches_pct = percent(branches_hit, branches_found)
-    if close_to(lines_pct, SCOREBOARD_LINES) and close_to(branches_pct, SCOREBOARD_BRANCHES):
+    if close_to(lines_pct, scoreboard_lines) and close_to(
+        branches_pct, scoreboard_branches
+    ):
         return ""
     tool = "gcov, cross-checked with lcov" if lcov_text else "gcov"
-    line_delta = abs(lines_pct - SCOREBOARD_LINES)
-    branch_delta = abs(branches_pct - SCOREBOARD_BRANCHES)
+    line_delta = abs(lines_pct - scoreboard_lines)
+    branch_delta = abs(branches_pct - scoreboard_branches)
     return (
         f"This run measured {lines_pct}% lines ({lines_hit} of {lines_found}) and "
         f"{branches_pct}% branches ({branches_hit} of {branches_found}) with {tool} "
-        f"on {SOURCE_FILTER} of GNU patch {GNU_VERSION} (tarball {TARBALL_SHA256}). "
-        f"patch-rs SCOREBOARD.md quotes 76.4% lines and 65.3% branches for the GNU original, "
-        f"from that repo's GitHub coverage run. This run is GNU patch {GNU_VERSION}'s own "
+        f"on {source_filter} of GNU patch {gnu_version} (tarball {tarball_sha256}). "
+        f"patch-rs SCOREBOARD.md quotes {scoreboard_lines}% lines and "
+        f"{scoreboard_branches}% branches for the GNU original, "
+        f"from that repo's GitHub coverage run. This run is GNU patch {gnu_version}'s own "
         f"test suite (2 expected failures, which still execute) after a --coverage build. "
         f"Headers, gnulib, and system includes are not in the percentage. The GitHub "
         f"run's compiler and file filter are not the same: lines differ by {line_delta:.1f} "

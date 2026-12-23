@@ -19,9 +19,9 @@ from darkcomb import private_corpus, repo_root
 def load_divergences(root: Path, target: str) -> dict[str, str]:
     """Map an input file name to the reason a person approved."""
     path = root / "targets" / f"{target}-divergences.toml"
-    if not path.is_file() and target == "patch" and root.resolve() == repo_root().resolve():
-        # Moved into targets/patch/known.toml in the private corpus (darkcomb #123).
-        private = private_corpus.find(*private_corpus.KNOWN.parts)
+    if not path.is_file() and root.resolve() == repo_root().resolve():
+        # Moved into targets/<tool>/known.toml in the private corpus (darkcomb #123).
+        private = private_corpus.find("targets", target, "known.toml")
         if private is not None:
             path = private
     if not path.is_file():

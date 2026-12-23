@@ -21,3 +21,55 @@ directed = false
 
 [run]
 chunk_minutes = 60
+
+# Draft only. darkcomb can read and check this file. It does not run ed.
+[source]
+url = "https://ftpmirror.gnu.org/gnu/ed/ed-1.22.6.tar.lz"
+checksum = "3f33b22135219c39c3c695f7b7171c2567d3e2a17c798c0a90607320cbb268f2"
+upstream_name = "GNU ed"
+build = "containers/Containerfile.gnu-ed"
+fuzz_build = "containers/Containerfile.gnu-ed-fuzz"
+coverage_build = "containers/Containerfile.gnu-ed"
+fuzz_script = "containers/gnu-ed-fuzz.sh"
+libfuzzer_script = "containers/gnu-ed-libfuzzer.sh"
+coverage_script = "containers/gnu-ed-coverage.sh"
+coverage_image = "localhost/darkcomb-gnu-ed:1.22.6"
+source_filter = "program C sources (headers and system includes excluded)"
+
+# Mirror HEAD recorded so the file names a commit. Not a coverage pin.
+[port]
+repo = "/work/ed-rs.git"
+mirror = "/work/ed-rs.git"
+commit = "c2e4cf4169bc05e47ebbba114e00981202dd5e9b"
+checkout = "/tmp/darkcomb-src/ed-rs"
+workdir = "ed-rs"
+binary_name = "ed-rs"
+build = "cargo build --release"
+fuzz_build = "cargo +nightly fuzz run"
+coverage_build = "cargo +nightly llvm-cov"
+coverage_out = "/tmp/darkcomb-src/ed-rust-cov.json"
+suite = "GNU ed test suite only"
+suite_env = "ED_BIN"
+commit_field = "ed_rs_commit"
+draft_paths = ["src/main.rs"]
+
+[roles]
+c_fuzz = true
+rust_fuzz = true
+compare = true
+coverage = true
+
+[stage]
+originals = "containers/gnu-ed-seeds/orig"
+seeds = "containers/gnu-ed-seeds"
+regressions = "tests/inputs/ed"
+locked = "results/ed/locked"
+
+[modes]
+fuzz = []
+compare_dry_run = []
+compare_apply = []
+
+[triage]
+tool_dir = "targets/ed"
+old_tool_dir = ""

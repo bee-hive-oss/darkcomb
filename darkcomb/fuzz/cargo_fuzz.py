@@ -1,7 +1,8 @@
-"""cargo-fuzz on the Rust port. The fuzz target stays in the patch-rs repo.
+"""cargo-fuzz on the Rust port named in the tool's settings file.
 
 ``./check.sh`` only calls the command builder and the run.json writer.
-The fuzz process itself runs on GitHub Actions.
+The fuzz process itself runs on GitHub Actions. The repo, pin, and
+workdir come from ``targets/<tool>.toml``.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from darkcomb.config import load_target
+from darkcomb.config import ConfigError, load_target, require_role, text_setting
 from darkcomb.fuzz.afl import chunk_minutes, resolve_seeds
 from darkcomb.guard import require_actions
 
@@ -27,25 +28,36 @@ PATCH_RS_FUZZ_PIN = "9a7d125b76efc4a6658fc0d4186560d7b638a3c6"
 
 def run(root: Path, target: str, args: Any) -> int:
     require_actions("fuzz")
-    if target != "patch":
-        raise SystemExit(f"unknown target: {target}")
-    config = load_target(root, target)
+    try:
+        config = load_target(root, target)
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+    require_role(config, "rust_fuzz")
+    commit = commit_from_summary(root, target)
+    pinned = text_setting(config, "port", "commit")
+    if pinned != commit:
+        raise SystemExit("port.commit does not match the recorded coverage commit")
     commit = fuzz_commit(root, target)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     seeds = resolve_seeds(args.seeds, bool(args.no_seeds), out / "seeds")
     minutes = chunk_minutes(args.minutes, config)
     write_run_json(out / "run.json", commit)
-    source = os.environ.get("DARKCOMB_PATCH_RS", "")
+    source = os.environ.get("DARKCOMB_PATCH_RS", "").strip()
     if source == "":
-        raise SystemExit("DARKCOMB_PATCH_RS is not set")
-    dest = out / "patch-rs"
+        source = text_setting(config, "port", "mirror")
+    workdir = text_setting(config, "port", "workdir")
+    if "/" in workdir or workdir in {".", ".."}:
+        raise SystemExit("port.workdir must be one directory name")
+    dest = out / workdir
     for command in prepare_commands(source, str(dest), commit, dest.exists()):
         completed = subprocess.run(command, check=False)
         if completed.returncode != 0:
             return int(completed.returncode)
     names = fuzz_target_names(_target_paths(dest))
-    fuzz_target = resolve_fuzz_target(os.environ.get("DARKCOMB_CARGO_FUZZ_TARGET"), names)
+    fuzz_target = resolve_fuzz_target(
+        os.environ.get("DARKCOMB_CARGO_FUZZ_TARGET"), names
+    )
     crashes = out / "crashes"
     crashes.mkdir(parents=True, exist_ok=True)
     command = cargo_command(
@@ -95,10 +107,14 @@ def write_run_json(path: Path, commit: str) -> None:
         raise ValueError("patch_rs_commit is not recorded")
     path.parent.mkdir(parents=True, exist_ok=True)
     document = {"engine": ENGINE, "patch_rs_commit": commit}
-    path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
-def prepare_commands(source: str, dest: str, commit: str, dest_exists: bool) -> list[list[str]]:
+def prepare_commands(
+    source: str, dest: str, commit: str, dest_exists: bool
+) -> list[list[str]]:
     """Clone into the output tree, then detach at the recorded commit.
 
     The caller's patch-rs checkout is left alone. No remote URL is added.

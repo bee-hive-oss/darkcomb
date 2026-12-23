@@ -27,7 +27,7 @@ def register(subparsers) -> None:
     command.add_argument(
         "--dry-run",
         action="store_true",
-        help="corpus mode: patch --dry-run -p0 (the default)",
+        help="corpus mode: compare_dry_run argv from the settings file (the default)",
     )
     command.add_argument(
         "--apply",

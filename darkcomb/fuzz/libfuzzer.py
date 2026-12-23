@@ -1,7 +1,8 @@
-"""libFuzzer on GNU patch's parser. The binary is built inside the fuzz image.
+"""libFuzzer on the parser named in the tool's settings file.
 
 ``./check.sh`` only calls the pure helpers. Compile and run happen on
-GitHub Actions, from ``containers/gnu-patch-libfuzzer.sh``.
+GitHub Actions. The hook path and the script path come from
+``targets/<tool>.toml``.
 """
 
 from __future__ import annotations
@@ -10,7 +11,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from darkcomb.config import load_target
+from darkcomb.config import (
+    ConfigError,
+    load_target,
+    repo_path,
+    require_role,
+    text_setting,
+)
 from darkcomb.fuzz.afl import chunk_minutes, resolve_seeds
 from darkcomb.guard import require_actions
 
@@ -28,15 +35,17 @@ PARSER_SOURCES = (
 
 def run(root: Path, target: str, args: Any) -> int:
     require_actions("fuzz")
-    if target != "patch":
-        raise SystemExit(f"unknown target: {target}")
-    config = load_target(root, target)
+    try:
+        config = load_target(root, target)
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+    require_role(config, "c_fuzz")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     seeds = resolve_seeds(args.seeds, bool(args.no_seeds), out / "seeds")
     minutes = chunk_minutes(args.minutes, config)
-    hook = root / "hooks" / "patch_parse.c"
-    script = root / "containers" / "gnu-patch-libfuzzer.sh"
+    hook = repo_path(root, str(config["fuzz"]["libfuzzer_hook"]))
+    script = repo_path(root, text_setting(config, "source", "libfuzzer_script"))
     if not hook.is_file():
         raise SystemExit(f"missing {hook}")
     if not script.is_file():
@@ -65,7 +74,9 @@ def timeout_seconds(config: dict[str, Any]) -> int:
     return value
 
 
-def compile_command(compiler: str, hook: str, source_dir: str, output: str) -> list[str]:
+def compile_command(
+    compiler: str, hook: str, source_dir: str, output: str
+) -> list[str]:
     """Clang argv that links the hook to the patch parser.
 
     ``-Dmain=unused_patch_main`` keeps patch.c's main out of the way so

@@ -18,11 +18,11 @@ from darkcomb.guard import require_actions
 
 ENGINE = "cargo-fuzz"
 
-# The patch-rs commit the cargo-fuzz engine builds (darkcomb #121): the first
-# patch-rs commit with the cargo-fuzz target in fuzz/fuzz_targets/. The
+# The patch-rs commit the cargo-fuzz engine builds (darkcomb #121, #136): the
+# patch-rs commit whose cargo-fuzz target treats a new C vs Rust mismatch as a crash. The
 # coverage pin in darkcomb/coverage/rust_side.py stays as it is, because the
 # coverage summaries describe that commit.
-PATCH_RS_FUZZ_PIN = "af23b4b2571d2fac2953dbdd999612ff3ec91b14"
+PATCH_RS_FUZZ_PIN = "9a7d125b76efc4a6658fc0d4186560d7b638a3c6"
 
 
 def run(root: Path, target: str, args: Any) -> int:

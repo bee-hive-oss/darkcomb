@@ -9,6 +9,7 @@ import signal
 import subprocess
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,8 +69,14 @@ def run_folder(
     timeout: float | None = None,
     gnu_binary: str | None = None,
     port_binary: str | None = None,
+    jobs: int = 1,
 ) -> dict[str, Any]:
-    """Run every input and return a JSON-ready report. A hang is a timeout."""
+    """Run every input and return a JSON-ready report. A hang is a timeout.
+
+    ``jobs`` 1 keeps the serial list. A larger pool uses more than one core.
+    """
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
+        raise SystemExit("jobs must be a positive integer")
     config = load_target(root, target)
     gnu = gnu_binary or os.environ.get("DARKCOMB_GNU_BINARY") or config["gnu_binary"]
     port = port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
@@ -80,10 +87,29 @@ def run_folder(
     if not files:
         raise SystemExit(f"no inputs in {inputs}")
     approved = load_divergences(root, target)
-    cases = [
-        _run_case(path, config, gnu, port, limit, approved) for path in files
-    ]
+    if jobs == 1:
+        cases = [
+            _run_case(path, config, gnu, port, limit, approved) for path in files
+        ]
+    else:
+        cases = _run_cases_parallel(files, config, gnu, port, limit, approved, jobs)
     return {"schema": "darkcomb.diff.v1", "target": target, "cases": cases}
+
+
+def _run_cases_parallel(
+    files: list[Path],
+    config: dict[str, Any],
+    gnu: str,
+    port: str,
+    timeout: float,
+    approved: dict[str, str],
+    jobs: int,
+) -> list[dict[str, Any]]:
+    def one(path: Path) -> dict[str, Any]:
+        return _run_case(path, config, gnu, port, timeout, approved)
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        return list(pool.map(one, files))
 
 
 def run_planned(

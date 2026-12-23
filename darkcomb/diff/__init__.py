@@ -39,6 +39,17 @@ def register(subparsers) -> None:
         default="",
         help="private directory for new divergence drafts",
     )
+    command.add_argument(
+        "--ledger",
+        default="",
+        help="private file of already-compared input hashes",
+    )
+    command.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="compare worker threads (1 keeps the serial runner)",
+    )
     command.set_defaults(func=_run)
 
 
@@ -49,14 +60,26 @@ def _run(args) -> int:
 
     root = repo_root()
     folder = Path(args.inputs)
-    if args.corpus or looks_like_corpus(folder):
-        if args.dry_run and args.apply:
-            raise SystemExit("pass only one of --dry-run and --apply")
-        mode = "apply" if args.apply else "dry-run"
-        dest = Path(args.divergences) if args.divergences else None
+    if args.dry_run and args.apply:
+        raise SystemExit("pass only one of --dry-run and --apply")
+    mode = "apply" if args.apply else "dry-run"
+    dest = Path(args.divergences) if args.divergences else None
+    if args.ledger:
+        from darkcomb.diff.ledger import compare_unseen
+
+        report = compare_unseen(
+            root,
+            args.target,
+            folder,
+            Path(args.ledger),
+            jobs=args.jobs,
+            mode=mode,
+            divergences=dest,
+        )
+    elif args.corpus or looks_like_corpus(folder):
         report = run_corpus_dir(root, args.target, folder, mode=mode, divergences=dest)
     else:
-        report = run_folder(root, args.target, folder)
+        report = run_folder(root, args.target, folder, jobs=args.jobs)
     json.dump(report, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

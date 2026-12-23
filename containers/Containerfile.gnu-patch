@@ -13,8 +13,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ARG PATCH_VERSION=2.8.1
 ARG PATCH_SHA256=0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff
 
-RUN curl -fsSL -o /tmp/patch.tar.gz \
-        "https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz" \
+# Cached outside downloads (darkcomb #137): the shared fuzz workflow puts SHA256-checked
+# saved copies in .download-cache/ in the build context. The saved copy is used when it is
+# there; otherwise the download runs as before. Either way the same pin is checked.
+COPY .download-cache/ /tmp/download-cache/
+
+RUN if [ -f "/tmp/download-cache/patch-${PATCH_VERSION}.tar.gz" ]; then \
+        cp "/tmp/download-cache/patch-${PATCH_VERSION}.tar.gz" /tmp/patch.tar.gz \
+        && echo "GNU patch tarball: saved copy from the download cache"; \
+    else \
+        curl -fsSL -o /tmp/patch.tar.gz \
+        "https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz"; \
+    fi \
     && echo "${PATCH_SHA256}  /tmp/patch.tar.gz" | sha256sum -c \
     && mkdir -p /opt/src \
     && tar -xzf /tmp/patch.tar.gz -C /opt/src \

@@ -86,6 +86,34 @@ def run_folder(
     return {"schema": "darkcomb.diff.v1", "target": target, "cases": cases}
 
 
+def run_planned(
+    name: str,
+    plan: Plan,
+    gnu: str,
+    port: str,
+    timeout: float,
+    approved: dict[str, str],
+) -> dict[str, Any]:
+    """Run one already-planned input and return the case record."""
+    _require_binary(gnu)
+    _require_binary(port)
+    gnu_run = _run_binary(gnu, plan, timeout)
+    port_run = _run_binary(port, plan, timeout)
+    label = suggest_class(name, gnu_run, port_run, approved)
+    case: dict[str, Any] = {
+        "input": name,
+        "class": label,
+        "confirmed": label == "intended divergence",
+        "agree": label == "agree",
+        "differences": differences(gnu_run, port_run),
+        "gnu": _public_run(gnu, plan, gnu_run),
+        "port": _public_run(port, plan, port_run),
+    }
+    if name in approved:
+        case["divergence_reason"] = approved[name]
+    return case
+
+
 def _run_case(
     path: Path,
     config: dict[str, Any],
@@ -94,22 +122,7 @@ def _run_case(
     timeout: float,
     approved: dict[str, str],
 ) -> dict[str, Any]:
-    plan = plan_input(path, config)
-    gnu_run = _run_binary(gnu, plan, timeout)
-    port_run = _run_binary(port, plan, timeout)
-    label = suggest_class(path.name, gnu_run, port_run, approved)
-    case: dict[str, Any] = {
-        "input": path.name,
-        "class": label,
-        "confirmed": label == "intended divergence",
-        "agree": label == "agree",
-        "differences": differences(gnu_run, port_run),
-        "gnu": _public_run(gnu, plan, gnu_run),
-        "port": _public_run(port, plan, port_run),
-    }
-    if path.name in approved:
-        case["divergence_reason"] = approved[path.name]
-    return case
+    return run_planned(path.name, plan_input(path, config), gnu, port, timeout, approved)
 
 
 def _run_binary(binary: str, plan: Plan, timeout: float) -> dict[str, Any]:

@@ -1,4 +1,9 @@
-"""Differential runs. ``darkcomb diff <target> <inputs>`` prints a JSON report."""
+"""Differential runs. ``darkcomb diff <target> <inputs>`` prints a JSON report.
+
+``--corpus`` reads an AFL corpus (also chosen when file names look like AFL
+queue ids or sha256 hex). Corpus mode defaults to ``--dry-run``, matching
+the C fuzzer. ``--apply`` compares a real apply instead.
+"""
 
 from __future__ import annotations
 
@@ -14,14 +19,44 @@ def register(subparsers) -> None:
     )
     command.add_argument("target")
     command.add_argument("inputs")
+    command.add_argument(
+        "--corpus",
+        action="store_true",
+        help="read an AFL corpus directory",
+    )
+    command.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="corpus mode: patch --dry-run -p0 (the default)",
+    )
+    command.add_argument(
+        "--apply",
+        action="store_true",
+        help="corpus mode: real apply, compare written files",
+    )
+    command.add_argument(
+        "--divergences",
+        default="",
+        help="private directory for new divergence drafts",
+    )
     command.set_defaults(func=_run)
 
 
 def _run(args) -> int:
     from darkcomb import repo_root
+    from darkcomb.diff.corpus import looks_like_corpus, run_corpus_dir
     from darkcomb.diff.runner import run_folder
 
-    report = run_folder(repo_root(), args.target, Path(args.inputs))
+    root = repo_root()
+    folder = Path(args.inputs)
+    if args.corpus or looks_like_corpus(folder):
+        if args.dry_run and args.apply:
+            raise SystemExit("pass only one of --dry-run and --apply")
+        mode = "apply" if args.apply else "dry-run"
+        dest = Path(args.divergences) if args.divergences else None
+        report = run_corpus_dir(root, args.target, folder, mode=mode, divergences=dest)
+    else:
+        report = run_folder(root, args.target, folder)
     json.dump(report, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

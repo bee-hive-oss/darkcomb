@@ -52,3 +52,45 @@ different exit code than a real apply. The diff harness replays crashes
 without `--dry-run`, so it can still confirm crashes found this way.
 `containers/gnu-patch-cmin.sh` still runs a real apply. It is out of scope
 for #103.
+
+## Cheap speedups (#118)
+
+`containers/gnu-patch-fuzz.sh` now does three things on every shard:
+
+- Every instance loads `containers/gnu-patch.dict` with `-x` (28 patch
+  syntax tokens, including `--- `, `+++ `, `@@ -`, `*** `, `diff `,
+  `Index: `, and the no-newline marker).
+- One CmpLog instance, and no extra job. With two or more cores the first
+  secondary is that instance (`-c` plus the CmpLog build). A one-core job
+  puts `-c` on main instead. The CmpLog binary is
+  `/opt/gnu/patch-2.8.1-cmplog/bin/patch`, built with `AFL_LLVM_CMPLOG=1`
+  and without ASan or UBSan.
+- `AFL_FAST_CAL=1` is set on a fresh start and on a resume.
+
+`--dry-run -p0` and `-m none` are unchanged. The main instance is still
+`-M main` on the ASan+UBSan binary.
+
+## Measured stability after #118
+
+Local fuzz image `localhost/darkcomb-patch-fuzz:89` (AFL++ 4.21c), with a
+CmpLog build of the same 2.8.1 pin installed beside it. `nproc` was forced
+to 4. One 2-minute piece from `containers/gnu-patch-seeds/`, fresh start,
+1 main plus 3 secondaries. Dec 23 2026.
+
+The ASan+UBSan main aborted in both runs with "We need at least one valid
+input seed that does not crash!" Every checked-in seed crashes that binary,
+so main has no `fuzzer_stats`. That abort is the same with and without the
+#118 flags. The plain secondaries finished 120 seconds. The after run's
+first secondary is the CmpLog instance: the log says `CmpLog level: 2`,
+`Cmplog forkserver successfully started`, and it wrote a queue.
+
+| instance | before execs/s | after execs/s | before paths | after paths | before stability | after stability |
+| --- | --- | --- | --- | --- | --- | --- |
+| main | aborted | aborted | none | none | none | none |
+| secondary1 | 2592.75 | 2997.56 | 1785 | 1992 | 99.83% | 99.84% |
+| secondary2 | 2601.08 | 3130.39 | 1614 | 1825 | 99.82% | 99.84% |
+| secondary3 | 2497.50 | 3116.18 | 1467 | 1771 | 99.81% | 99.84% |
+
+Paths are `corpus_count`. The after secondary1 is the CmpLog instance and
+its queue has 1992 files. Stability stayed at about 99.8% or better. The
+after logs show `Loaded 28 extra tokens` from `gnu-patch.dict`.

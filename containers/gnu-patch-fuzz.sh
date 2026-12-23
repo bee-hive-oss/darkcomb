@@ -38,10 +38,10 @@
 #
 # Resume (#100): when OUT/afl already holds an instance queue from an
 # earlier piece or job, that instance restarts with `-i -` and
-# AFL_AUTORESUME=1 (plus AFL_FAST_CAL=1, so the restored queue is not
-# calibrated at full cost again). With no saved state the run starts from
-# the seeds as before. Caller seeds that are not already in a queue are
-# added as OUT/afl/foreign/queue, which the main instance imports through
+# AFL_AUTORESUME=1. AFL_FAST_CAL=1 is set on fresh starts and on resumes
+# (#118), so calibration stays cheap either way. With no saved state the
+# run starts from the seeds as before. Caller seeds that are not already
+# in a queue are added as OUT/afl/foreign/queue, which the main instance imports through
 # the normal AFL sync (AFL_IMPORT_FIRST=1, so at start). The shared GitHub workflow keeps that state in
 # Actions artifacts. Artifacts last 90 days and then vanish. The Actions
 # cache can be evicted earlier and is not a backup. No third store.
@@ -128,6 +128,10 @@ build_patch() {
 		if [ "$mode" = san ]; then
 			export AFL_USE_ASAN=1
 			export AFL_USE_UBSAN=1
+		elif [ "$mode" = cmplog ]; then
+			unset AFL_USE_ASAN
+			unset AFL_USE_UBSAN
+			export AFL_LLVM_CMPLOG=1
 		else
 			unset AFL_USE_ASAN
 			unset AFL_USE_UBSAN
@@ -288,8 +292,10 @@ SHA256=0f7b43c7ea450c5d3e9eaf8301177628bc0171d580b2bd6a72822409767144ff
 URL="https://ftpmirror.gnu.org/gnu/patch/patch-${VERSION}.tar.gz"
 PREFIX="/opt/gnu/patch-${VERSION}"
 PLAIN_PREFIX="/opt/gnu/patch-${VERSION}-plain"
+CMPLOG_PREFIX="/opt/gnu/patch-${VERSION}-cmplog"
 BINARY="${PREFIX}/bin/patch"
 PLAIN_BINARY="${PLAIN_PREFIX}/bin/patch"
+CMPLOG_BINARY="${CMPLOG_PREFIX}/bin/patch"
 
 case $MINUTES in
 	''|*[!0-9]*)
@@ -302,7 +308,7 @@ if [ "$MINUTES" -lt 1 ]; then
 	exit 2
 fi
 
-if [ ! -x "$BINARY" ] || [ ! -x "$PLAIN_BINARY" ]; then
+if [ ! -x "$BINARY" ] || [ ! -x "$PLAIN_BINARY" ] || [ ! -x "$CMPLOG_BINARY" ]; then
 	TREE=${DARKCOMB_PATCH_TREE:-/tmp/darkcomb-patch-${VERSION}}
 	parent=$(dirname "$TREE")
 	mkdir -p "$parent"
@@ -336,6 +342,11 @@ if [ ! -x "$BINARY" ] || [ ! -x "$PLAIN_BINARY" ]; then
 		rm -rf "${TREE}-plain"
 		cp -a "$TREE" "${TREE}-plain"
 		build_patch "${TREE}-plain" "$PLAIN_PREFIX" plain
+	fi
+	if [ ! -x "$CMPLOG_BINARY" ]; then
+		rm -rf "${TREE}-cmplog"
+		cp -a "$TREE" "${TREE}-cmplog"
+		build_patch "${TREE}-cmplog" "$CMPLOG_PREFIX" cmplog
 	fi
 fi
 
@@ -451,6 +462,8 @@ export AFL_NO_AFFINITY=1
 # A core_pattern pipe aborts AFL before the first exec. GitHub runners use
 # that pattern. Keep the run going.
 export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+# Fresh starts and resumes both calibrate quickly (#118).
+export AFL_FAST_CAL=1
 export AFL_USE_ASAN=1
 export AFL_USE_UBSAN=1
 export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:symbolize=0}"
@@ -476,8 +489,19 @@ else
 fi
 cd "$WORK"
 # One -M main on the sanitizer binary. One -S secondary per remaining core
-# on the plain binary. nproc 1 starts only the main. Every instance shares
-# -o "$OUT/afl" and still passes --dry-run, -p0 and -m none.
+# on the plain binary. nproc 1 starts only the main. The first secondary is
+# the CmpLog instance (-c). A one-core job puts -c on main instead, so the
+# job count does not grow. Every instance loads the patch dictionary (-x)
+# and still passes --dry-run, -p0 and -m none (#118).
+DICT=$SCRIPT_DIR/gnu-patch.dict
+if [ ! -f "$DICT" ]; then
+	echo "missing AFL dictionary: $DICT" >&2
+	exit 2
+fi
+if [ ! -x "$CMPLOG_BINARY" ]; then
+	echo "missing CmpLog binary: $CMPLOG_BINARY" >&2
+	exit 2
+fi
 echo "afl main plus $secondaries secondaries"
 main_pid=""
 sec_pids=""
@@ -490,7 +514,13 @@ stop_afl() {
 }
 trap stop_afl INT TERM
 set +e
-afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -M main -V "$LIMIT" -m none \
+main_extra=""
+if [ "$secondaries" -lt 1 ]; then
+	main_extra="-c $CMPLOG_BINARY"
+fi
+# shellcheck disable=SC2086
+afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -M main \
+	$main_extra -x "$DICT" -V "$LIMIT" -m none \
 	-- "$BINARY" --dry-run -p0 >"$OUT/afl-fuzz.log" 2>&1 &
 main_pid=$!
 # Give the main instance a moment to create the shared sync dir. A missing
@@ -504,9 +534,15 @@ if [ "$secondaries" -gt 0 ]; then
 fi
 i=1
 while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
+	extra=""
+	if [ "$i" -eq 1 ]; then
+		extra="-c $CMPLOG_BINARY"
+	fi
+	# shellcheck disable=SC2086
 	env -u AFL_USE_ASAN -u AFL_USE_UBSAN \
-		afl-fuzz -i "$(afl_in "$OUT" "secondary$i" "$INPUTS")" -o "$OUT/afl" -S "secondary$i" \
-		-V "$LIMIT" -m none -- "$PLAIN_BINARY" --dry-run -p0 \
+		afl-fuzz -i "$(afl_in "$OUT" "secondary$i" "$INPUTS")" -o "$OUT/afl" \
+		-S "secondary$i" $extra -x "$DICT" -V "$LIMIT" -m none \
+		-- "$PLAIN_BINARY" --dry-run -p0 \
 		>"$OUT/afl-fuzz-secondary$i.log" 2>&1 &
 	sec_pids="$sec_pids $!"
 	i=$((i + 1))

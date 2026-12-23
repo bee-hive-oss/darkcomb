@@ -2,9 +2,10 @@
 # is not used here. The tarball download happens in this build. The fuzz run
 # (`podman run --network=none`) does not fetch anything and reads no tokens.
 #
-# Two binaries share that tarball pin. The main fuzzer uses the ASan+UBSan
-# build. Each secondary uses the plain build. The image env keeps the
-# sanitizers on for the main instance.
+# Three binaries share that tarball pin. The main fuzzer uses the ASan+UBSan
+# build. Each secondary uses the plain build. One CmpLog build
+# (AFL_LLVM_CMPLOG=1, no sanitizers) is the -c binary for one instance.
+# The image env keeps the sanitizers on for the main instance.
 FROM docker.io/library/debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -35,6 +36,12 @@ RUN curl -fsSL -o /tmp/patch.tar.gz \
         ./configure --prefix="/opt/gnu/patch-${PATCH_VERSION}-plain" CC=afl-clang-fast CFLAGS="-O1 -g" \
     && env -u AFL_USE_ASAN -u AFL_USE_UBSAN make -j"$(nproc)" \
     && env -u AFL_USE_ASAN -u AFL_USE_UBSAN make install \
+    && cp -a "/opt/src/patch-${PATCH_VERSION}" "/opt/src/patch-${PATCH_VERSION}-cmplog" \
+    && cd "/opt/src/patch-${PATCH_VERSION}-cmplog" \
+    && env -u AFL_USE_ASAN -u AFL_USE_UBSAN AFL_LLVM_CMPLOG=1 \
+        ./configure --prefix="/opt/gnu/patch-${PATCH_VERSION}-cmplog" CC=afl-clang-fast CFLAGS="-O1 -g" \
+    && env -u AFL_USE_ASAN -u AFL_USE_UBSAN AFL_LLVM_CMPLOG=1 make -j"$(nproc)" \
+    && env -u AFL_USE_ASAN -u AFL_USE_UBSAN AFL_LLVM_CMPLOG=1 make install \
     && rm -f /tmp/patch.tar.gz
 
 WORKDIR /opt/src/patch-2.8.1

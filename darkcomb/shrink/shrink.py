@@ -7,6 +7,7 @@ no change, or when ``max_calls`` is used up.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -18,12 +19,22 @@ def shrink(
     still_fails: Predicate,
     *,
     max_calls: int = 5000,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Return the smallest failing input found, and whether the cap stopped it."""
+    """Return the smallest failing input found, and whether a cap stopped it.
+
+    ``deadline`` is a ``time.monotonic`` value. None means no wall-clock cap.
+    When the deadline is reached, ``call`` stops the same way ``max_calls``
+    does: it returns None and sets ``limited``.
+    """
+    if deadline is not None and (
+        isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+    ):
+        raise TypeError("deadline must be a monotonic timestamp or None")
     state = {"calls": 0, "limited": False}
 
     def call(candidate: bytes) -> bool | None:
-        if state["calls"] >= max_calls:
+        if state["calls"] >= max_calls or _past(deadline):
             state["limited"] = True
             return None
         state["calls"] += 1
@@ -54,6 +65,10 @@ def shrink_report(original: bytes, shrunk: dict[str, Any]) -> dict[str, Any]:
 
 def _done(data: bytes, state: dict[str, Any]) -> dict[str, Any]:
     return {"data": data, "calls": state["calls"], "limited": state["limited"]}
+
+
+def _past(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
 
 
 def _remove_chunks(data: bytes, call) -> tuple[bytes, bool]:

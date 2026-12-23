@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -31,6 +32,8 @@ TOOL_DIR = "gnu-patch"
 KINDS = ("crashes", "hangs")
 TAG_LEN = 16
 MAX_INPUT = 1 << 20
+# Per input, not per replay. A starting default, not a measured optimum.
+DEFAULT_BUDGET = 60.0
 _SIGNALS = {132: "SIGILL", 134: "SIGABRT", 136: "SIGFPE", 139: "SIGSEGV"}
 _SKIP_FRAME = ("__interceptor_", "__asan", "__sanitizer", "__ubsan")
 _SKIP_WHERE = ("libasan", "libclang_rt", "compiler-rt", "sanitizer_common")
@@ -76,23 +79,81 @@ def triage(
     index: dict[str, Any],
     *,
     max_calls: int = 2000,
+    budget: float | None = DEFAULT_BUDGET,
 ) -> list[dict[str, Any]]:
-    """Fold ``inputs`` into ``index`` and return one draft per new fingerprint."""
+    """Fold ``inputs`` into ``index`` and return one draft per new fingerprint.
+
+    Identical bytes are replayed once. A fingerprint already in ``index``,
+    or an input whose sha256 is already the stored example, is not shrunk
+    again. ``budget`` is the wall-clock seconds allowed for one shrink.
+    None disables that cap. 60 seconds is a starting default, not a measured
+    optimum. The issue 19 GNU hang is not refiled.
+    """
+    if budget is not None and (
+        isinstance(budget, bool) or not isinstance(budget, (int, float))
+    ):
+        raise TypeError("budget must be seconds or None")
+    if budget is not None and budget < 0:
+        raise SystemExit("budget must be zero or more")
     drafts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    issue_19 = _issue_19_bytes()
     for _name, data in inputs:
+        if not isinstance(data, bytes):
+            raise TypeError("crash inputs must be bytes")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        if issue_19 is not None and data == issue_19:
+            continue
+        known_bytes = _by_hash(index, digest)
+        if known_bytes is not None:
+            observe(
+                index,
+                location=known_bytes["location"],
+                failure_type=known_bytes["failure_type"],
+                input_bytes=data,
+            )
+            continue
         found = run(data)
         if found is None:
             continue
         if found.location is not None:
             fp = fingerprint(found.location, found.failure_type)
             if _known(index, fp):
-                observe(index, location=found.location, failure_type=found.failure_type, input_bytes=data)
+                observe(
+                    index,
+                    location=found.location,
+                    failure_type=found.failure_type,
+                    input_bytes=data,
+                )
                 continue
-        small = shrink(data, _same(run, found), max_calls=max_calls)
-        final = _settle(run, small["data"], found)
+        if found.location is None and _known_hang(index, data, found.failure_type):
+            observe(
+                index,
+                location=_hang_location(data),
+                failure_type=found.failure_type,
+                input_bytes=data,
+            )
+            continue
+        deadline = None if budget is None else time.monotonic() + float(budget)
+        small = shrink(data, _same(run, found), max_calls=max_calls, deadline=deadline)
+        past = deadline is not None and time.monotonic() >= deadline
+        if found.location is None and small["limited"] and past:
+            final = Outcome(
+                found.failure_type, _hang_location(small["data"]), found.stack
+            )
+        else:
+            final = _settle(run, small["data"], found)
         fp = fingerprint(final.location, final.failure_type)
         known = _known(index, fp)
-        observe(index, location=final.location, failure_type=final.failure_type, input_bytes=small["data"])
+        observe(
+            index,
+            location=final.location,
+            failure_type=final.failure_type,
+            input_bytes=data,
+        )
         if not known:
             drafts.append(_draft(fp, final, small["data"], shrink_report(data, small)))
     return drafts
@@ -197,13 +258,35 @@ def _settle(run: Run, small: bytes, first: Outcome) -> Outcome:
     """The outcome for the minimized input. A hang is named after its input."""
     now = run(small) or first
     if now.location is None:
-        digest = hashlib.sha256(small).hexdigest()[:TAG_LEN]
-        return Outcome(now.failure_type, f"hang:{digest}", now.stack)
+        return Outcome(now.failure_type, _hang_location(small), now.stack)
     return now
 
 
 def _known(index: dict[str, Any], fp: str) -> bool:
     return any(item["fingerprint"] == fp for item in index["findings"])
+
+
+def _hang_location(data: bytes) -> str:
+    return f"hang:{hashlib.sha256(data).hexdigest()[:TAG_LEN]}"
+
+
+def _by_hash(index: dict[str, Any], digest: str) -> dict[str, Any] | None:
+    for item in index["findings"]:
+        if item.get("example_sha256") == digest:
+            return item
+    return None
+
+
+def _known_hang(index: dict[str, Any], data: bytes, failure_type: str) -> bool:
+    return _known(index, fingerprint(_hang_location(data), failure_type))
+
+
+def _issue_19_bytes() -> bytes | None:
+    """The checked-in GNU hang. Compare already knows it; do not refile it."""
+    path = repo_root() / "tests" / "inputs" / "patch" / "issue-19-hang.diff"
+    if not path.is_file():
+        return None
+    return path.read_bytes()
 
 
 def _top_frame(output: str) -> str:

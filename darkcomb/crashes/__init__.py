@@ -30,7 +30,7 @@ def register(subparsers) -> None:
     triage.add_argument("--replay", required=True, help="shell command; {input} is the file")
     triage.add_argument("--drafts", default=str(STATE / "crash-drafts"))
     triage.add_argument("--index", default=str(STATE / "crash-index.json"))
-    triage.add_argument("--timeout", type=int, default=10, help="seconds per replay")
+    triage.add_argument("--timeout", type=int, default=2, help="seconds per replay")
     triage.add_argument("--max-calls", type=int, default=2000, help="replays per shrink")
     triage.set_defaults(func=_triage)
 

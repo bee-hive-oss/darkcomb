@@ -2,7 +2,7 @@
 
 Finds bugs nobody has found yet in GNU tools and their Rust ports by aiming at the code no test ever reaches.
 
-![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)
+![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)
 
 Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
 

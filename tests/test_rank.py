@@ -1,9 +1,10 @@
 """Ranking rules. The samples are inline and do not use the network or git."""
 
 import json
+import re
 from collections import Counter
 
-from darkcomb import repo_root
+from darkcomb import private_corpus, repo_root
 from darkcomb.cli import build_parser
 from darkcomb.rank.rank import _rank_side, line_marks, rank_spot
 from darkcomb.rank.report import render
@@ -150,15 +151,30 @@ def test_committed_report_totals_match_the_coverage_summaries():
     rust_summary = json.loads(
         (results / "rust-coverage-summary.json").read_text(encoding="utf-8")
     )
-    ranked = json.loads((results / "ranked.json").read_text(encoding="utf-8"))
     report = (results / "REPORT.md").read_text(encoding="utf-8")
-    spots = ranked["spots"]
-    assert ranked["schema"] == "darkcomb.ranked.v1"
-    assert ranked["target"] == "patch"
-    assert len(spots) == c_summary["dark_spots"] + rust_summary["dark_spots"]
-    assert sum(spot["side"] == "c" for spot in spots) == c_summary["dark_spots"]
-    assert sum(spot["side"] == "rust" for spot in spots) == rust_summary["dark_spots"]
-    assert all(spot["rank"] in (1, 2, 3) and spot["reason"] for spot in spots)
+    # ranked.json moved to the private corpus (darkcomb #123).
+    ranked_path = private_corpus.locate(
+        results / "ranked.json", *(private_corpus.RESULTS / "ranked.json").parts
+    )
+    if ranked_path is not None:
+        ranked = json.loads(ranked_path.read_text(encoding="utf-8"))
+        spots = ranked["spots"]
+        assert ranked["schema"] == "darkcomb.ranked.v1"
+        assert ranked["target"] == "patch"
+        assert len(spots) == c_summary["dark_spots"] + rust_summary["dark_spots"]
+        assert sum(spot["side"] == "c" for spot in spots) == c_summary["dark_spots"]
+        assert sum(spot["side"] == "rust" for spot in spots) == rust_summary["dark_spots"]
+        assert all(spot["rank"] in (1, 2, 3) and spot["reason"] for spot in spots)
+        ranks = sorted(Counter(spot["rank"] for spot in spots).items())
+    else:
+        ranks = [
+            (int(rank), int(count))
+            for rank, count in re.findall(r"^- Rank (\d+): (\d+)$", report, re.MULTILINE)
+        ]
+        assert [rank for rank, _ in ranks] == [1, 2, 3]
+        assert sum(count for _, count in ranks) == (
+            c_summary["dark_spots"] + rust_summary["dark_spots"]
+        )
     assert "\u2014" not in report and "\u2013" not in report
     for block, label in (
         (c_summary["lines"], "lines"),
@@ -169,5 +185,5 @@ def test_committed_report_totals_match_the_coverage_summaries():
         assert f"{block['percent']}% ({block['hit']} of {block['found']})" in report, label
     assert f"{c_summary['dark_spots']} dark spots." in report
     assert f"{rust_summary['dark_spots']} dark spots." in report
-    for rank, count in sorted(Counter(spot["rank"] for spot in spots).items()):
+    for rank, count in ranks:
         assert f"- Rank {rank}: {count}" in report

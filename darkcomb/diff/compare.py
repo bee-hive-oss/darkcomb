@@ -13,10 +13,17 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from darkcomb import private_corpus, repo_root
+
 
 def load_divergences(root: Path, target: str) -> dict[str, str]:
     """Map an input file name to the reason a person approved."""
     path = root / "targets" / f"{target}-divergences.toml"
+    if not path.is_file() and target == "patch" and root.resolve() == repo_root().resolve():
+        # Moved into targets/patch/known.toml in the private corpus (darkcomb #123).
+        private = private_corpus.find(*private_corpus.KNOWN.parts)
+        if private is not None:
+            path = private
     if not path.is_file():
         return {}
     data = tomllib.loads(path.read_text(encoding="utf-8"))

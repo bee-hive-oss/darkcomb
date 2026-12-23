@@ -2,7 +2,7 @@
 
 import json
 
-from darkcomb import repo_root
+from darkcomb import private_corpus, repo_root
 from darkcomb.cli import build_parser
 from darkcomb.history.cmd import source_names
 from darkcomb.history_cve.cve import (
@@ -210,7 +210,17 @@ def test_committed_history_matches_dark_spots():
     root = repo_root()
     path = root / "results" / "patch" / "history-cve.json"
     document = json.loads(path.read_text(encoding="utf-8"))
-    spots = json.loads((root / "results" / "patch" / "c-dark-spots.json").read_text())
+    # The dark-spot list moved to the private corpus (darkcomb #123).
+    spots_path = private_corpus.locate(
+        root / "results" / "patch" / "c-dark-spots.json",
+        *(private_corpus.RESULTS / "c-dark-spots.json").parts,
+    )
+    if spots_path is None:
+        summary = json.loads((root / "results" / "patch" / "c-coverage-summary.json").read_text())
+        assert len(document["spots"]) == summary["dark_spots"]
+        spots = {"spots": document["spots"]}
+    else:
+        spots = json.loads(spots_path.read_text())
     assert document["schema"] == SCHEMA
     assert document["target"] == "patch"
     assert document["source"] == "cve"

@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from darkcomb import private_corpus
 from darkcomb.config import load_target
 from darkcomb.diff.compare import clustered_drafts, load_divergences
 from darkcomb.diff.runner import Plan, run_planned
@@ -169,11 +170,12 @@ def _input_files(folder: Path) -> list[Path]:
 
 
 def _known_bytes(root: Path) -> dict[str, bytes]:
+    # Moved to the private corpus (darkcomb #123); the old public path is a fallback.
     folder = root / "tests" / "inputs" / "patch"
     found: dict[str, bytes] = {}
     for name in _KNOWN_FILES:
-        path = folder / name
-        if path.is_file():
+        path = private_corpus.locate(folder / name, *(private_corpus.INPUTS / name).parts)
+        if path is not None:
             found[name] = path.read_bytes()
     return found
 

@@ -22,7 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from darkcomb import repo_root
+from darkcomb import private_corpus, repo_root
 from darkcomb.findings.fingerprint import empty_document, fingerprint, observe
 from darkcomb.guard import require_actions
 from darkcomb.shrink.shrink import shrink, shrink_report
@@ -285,8 +285,12 @@ def _known_hang(index: dict[str, Any], data: bytes, failure_type: str) -> bool:
 
 def _issue_19_bytes() -> bytes | None:
     """The checked-in GNU hang. Compare already knows it; do not refile it."""
-    path = repo_root() / "tests" / "inputs" / "patch" / "issue-19-hang.diff"
-    if not path.is_file():
+    # Moved to the private corpus (darkcomb #123); the old public path is a fallback.
+    path = private_corpus.locate(
+        repo_root() / "tests" / "inputs" / "patch" / "issue-19-hang.diff",
+        *(private_corpus.INPUTS / "issue-19-hang.diff").parts,
+    )
+    if path is None:
         return None
     return path.read_bytes()
 

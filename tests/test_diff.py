@@ -4,7 +4,9 @@ import stat
 import time
 from pathlib import Path
 
-from darkcomb import repo_root
+import pytest
+
+from darkcomb import private_corpus, repo_root
 from darkcomb.cli import build_parser
 from darkcomb.diff.compare import load_divergences, suggest_class
 from darkcomb.diff.runner import plan_input, run_folder
@@ -67,22 +69,35 @@ def _root(tmp: Path, gnu: Path, port: Path, divergences: str = "") -> Path:
     return tmp
 
 
+def _known_input(name: str) -> Path:
+    """A moved known input: the private corpus copy, else the old public path (darkcomb #123)."""
+    path = private_corpus.locate(INPUTS / name, *(private_corpus.INPUTS / name).parts)
+    if path is None:
+        pytest.skip("known inputs live in the private corpus checkout, which is not here")
+    return path
+
+
 def test_committed_inputs_plan_the_known_invocations():
-    hang = plan_input(INPUTS / "issue-19-hang.diff", INVOKE)
+    hang = plan_input(_known_input("issue-19-hang.diff"), INVOKE)
     assert hang.stdin_path is None
     assert hang.args[0] == "-i"
     assert hang.args[-1] == "f"
     assert hang.seeds == (("f", b"a\nb\nc\n"),)
-    dry = plan_input(INPUTS / "issue-75-dry-run.diff", INVOKE)
+    dry_path = _known_input("issue-75-dry-run.diff")
+    dry = plan_input(dry_path, INVOKE)
     assert dry.args == ("--dry-run", "-p0")
-    assert dry.stdin_path == INPUTS / "issue-75-dry-run.diff"
+    assert dry.stdin_path == dry_path
     assert dry.seeds == (("f", b"1\n"),)
-    unified = INPUTS / "issue-75-dry-run.diff"
+    unified = dry_path
     assert unified.read_bytes().startswith(b"--- f\n")
 
 
 def test_dry_run_is_approved_and_the_hang_is_not():
-    approved = load_divergences(repo_root(), "patch")
+    root = repo_root()
+    moved = root / "targets" / "patch-divergences.toml"
+    if not moved.is_file() and private_corpus.find(*private_corpus.KNOWN.parts) is None:
+        pytest.skip("approved divergences live in the private corpus checkout, which is not here")
+    approved = load_divergences(root, "patch")
     assert "issue-75-dry-run.diff" in approved
     assert "issue-19-hang.diff" not in approved
 
@@ -110,7 +125,8 @@ def test_a_hang_is_reported_as_a_timeout(tmp_path: Path):
     root = _root(tmp_path / "root", gnu, port)
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    (inputs / "issue-19-hang.diff").write_bytes(b"3d2\n.\n")
+    hang_input = _known_input("issue-19-hang.diff")
+    (inputs / "issue-19-hang.diff").write_bytes(hang_input.read_bytes())
     started = time.monotonic()
     report = run_folder(root, "patch", inputs, timeout=0.5)
     assert time.monotonic() - started < 5

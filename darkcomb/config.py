@@ -91,6 +91,11 @@ _OPTIONAL: dict[str, dict[str, type]] = {
 }
 # Filename to label. Keys are the tool's own input names.
 _FREE_TABLES = {"known"}
+# A present table may omit these. A missing key stays out of the loaded dict.
+# port.fuzz_commit is the optional cargo-fuzz checkout (#163). ed leaves it out.
+_OPTIONAL_KEYS: dict[str, dict[str, type]] = {
+    "port": {"fuzz_commit": str},
+}
 ENGINE_TABLES = ("source", "port", "roles", "stage", "modes")
 
 
@@ -112,8 +117,14 @@ def _type_ok(value: Any, expected: type) -> bool:
     return type(value) is expected
 
 
-def _check_table(data: dict[str, Any], types: dict[str, type], prefix: str) -> None:
-    allowed = set(types)
+def _check_table(
+    data: dict[str, Any],
+    types: dict[str, type],
+    prefix: str,
+    optional: dict[str, type] | None = None,
+) -> None:
+    optional = {} if optional is None else optional
+    allowed = set(types) | set(optional)
     for key in data:
         dotted = f"{prefix}.{key}" if prefix else key
         if key not in allowed:
@@ -122,6 +133,12 @@ def _check_table(data: dict[str, Any], types: dict[str, type], prefix: str) -> N
         dotted = f"{prefix}.{key}" if prefix else key
         if key not in data:
             raise ConfigError(dotted, f"missing field: {dotted}")
+        if not _type_ok(data[key], expected):
+            raise ConfigError(dotted, f"bad type for field: {dotted}")
+    for key, expected in optional.items():
+        if key not in data:
+            continue
+        dotted = f"{prefix}.{key}" if prefix else key
         if not _type_ok(data[key], expected):
             raise ConfigError(dotted, f"bad type for field: {dotted}")
 
@@ -156,7 +173,7 @@ def validate(data: object) -> dict[str, Any]:
         child = data[name]
         if type(child) is not dict:
             raise ConfigError(name, f"bad type for field: {name}")
-        _check_table(child, types, name)
+        _check_table(child, types, name, _OPTIONAL_KEYS.get(name))
     for name in _FREE_TABLES:
         if name not in data:
             continue

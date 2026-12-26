@@ -35,11 +35,14 @@ coverage_script = "containers/gnu-patch-coverage.sh"
 coverage_image = "localhost/darkcomb-gnu-patch:2.8.1"
 source_filter = "src/*.c (headers, gnulib, and system includes excluded)"
 
-# Rust port. The pin is the coverage commit. Do not move it here.
+# Rust port. commit is the coverage pin. Do not move it here.
+# fuzz_commit is the optional cargo-fuzz checkout (#163). Tools that omit
+# it are checked out at port.commit.
 [port]
 repo = "/work/patch-rs.git"
 mirror = "/work/patch-rs.git"
 commit = "b7c3311f406a54b65c8eb95c48916f5902f84374"
+fuzz_commit = "9a7d125b76efc4a6658fc0d4186560d7b638a3c6"
 checkout = "/tmp/darkcomb-src/patch-rs"
 workdir = "patch-rs"
 binary_name = "patch"

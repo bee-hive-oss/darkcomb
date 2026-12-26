@@ -2,7 +2,8 @@
 
 ``./check.sh`` only calls the command builder and the run.json writer.
 The fuzz process itself runs on GitHub Actions. The repo, pin, and
-workdir come from ``targets/<tool>.toml``.
+workdir come from ``targets/<tool>.toml``. The checkout is
+``port.fuzz_commit`` when that key is set, and ``port.commit`` otherwise.
 """
 
 from __future__ import annotations
@@ -18,12 +19,6 @@ from darkcomb.fuzz.afl import chunk_minutes, resolve_seeds
 from darkcomb.guard import require_actions
 
 ENGINE = "cargo-fuzz"
-
-# The patch-rs commit the cargo-fuzz engine builds (darkcomb #121, #136): the
-# patch-rs commit whose cargo-fuzz target treats a new C vs Rust mismatch as a crash. The
-# coverage pin in darkcomb/coverage/rust_side.py stays as it is, because the
-# coverage summaries describe that commit.
-PATCH_RS_FUZZ_PIN = "9a7d125b76efc4a6658fc0d4186560d7b638a3c6"
 
 
 def run(root: Path, target: str, args: Any) -> int:
@@ -72,12 +67,23 @@ def run(root: Path, target: str, args: Any) -> int:
 
 
 def fuzz_commit(root: Path, target: str) -> str:
-    """The fuzz pin when it is set, else the commit the coverage summary records."""
-    if PATCH_RS_FUZZ_PIN:
-        if not _hex40(PATCH_RS_FUZZ_PIN):
-            raise SystemExit("patch-rs fuzz pin is not a full commit sha")
-        return PATCH_RS_FUZZ_PIN
-    return commit_from_summary(root, target)
+    """The cargo-fuzz checkout for one tool.
+
+    ``port.fuzz_commit`` wins when the settings file sets it. Otherwise the
+    tool is checked out at ``port.commit``, so a tool with no separate fuzz
+    pin never checks out patch's pin.
+    """
+    try:
+        config = load_target(root, target)
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+    port = config.get("port")
+    if type(port) is dict and "fuzz_commit" in port:
+        pin = port["fuzz_commit"]
+        if type(pin) is not str or not _hex40(pin):
+            raise SystemExit("port.fuzz_commit is not a full commit sha")
+        return pin
+    return text_setting(config, "port", "commit")
 
 
 def commit_from_summary(root: Path, target: str) -> str:

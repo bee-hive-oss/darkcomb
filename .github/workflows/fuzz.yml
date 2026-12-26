@@ -6,9 +6,14 @@ name: Fuzz
 # Full mode: five shard jobs at once (one 4-core runner each; the script starts one AFL instance per core).
 # Each shard runs 4 pieces of PIECE_MINUTES (one value: the script's minutes argument, so AFL's -V limit),
 # each piece step has a 35 minute timeout, so there are 15 minutes of slack after AFL's limit.
+# A piece watchdog stops the piece's container with docker stop -t 20 once MINUTES + 10 minutes have
+# passed, so a resumed piece that overruns still ends inside its step and the 35 minute timeout stays
+# the outer guard only. A watchdog stop is logged as "piece N: stopped by the piece watchdog".
 #
-# Store (darkcomb #104): the private repo <this repo>-corpus (bee-hive-oss/darkcomb-corpus), written with
-# the fine-grained token in the DARKCOMB_CORPUS_TOKEN secret (contents read and write on that repo only).
+# Store (darkcomb #104): the private repo named by [github_fuzz] corpus_repo = "<org>/<name>" (same org
+# only), or <this repo>-corpus when that key is absent (bee-hive-oss/darkcomb-corpus), written with the
+# fine-grained token in the FUZZ_CORPUS_TOKEN secret, or DARKCOMB_CORPUS_TOKEN while FUZZ_CORPUS_TOKEN is
+# not set (one release of fallback; contents read and write on that repo only).
 # This repo's own job permissions stay read-only. The token is only used by git on the runner, never inside
 # a fuzz container. Layout on its main (darkcomb #122): targets/<tool>/corpus/ (the cmin'd corpus, files
 # named by content hash), targets/<tool>/crashes/ (crash and hang inputs, grow-only, never cmin'd),
@@ -24,15 +29,19 @@ name: Fuzz
 # the cmin'd union through the coverage build, commits the cmin'd corpus, the new crash files, the
 # coverage snapshot and any new coverage findings to main, keeps one single-commit state ref per shard at
 # refs/fuzz/state/<tool>/shard-<N> (outside main's history, so main stays small), and deletes the run's refs.
+# After publishing, the merge job also deletes leftover run refs of older runs (cancelled runs, failed
+# merges): every refs/fuzz/<run>/... ref whose run is not this run and is older than the newest 3 run ids.
+# refs/fuzz/state/* and main are never touched, and that cleanup never blocks the chain.
 # If the replay script or coverage image is missing, or replay fails, corpus and crashes are still
 # published and the previous coverage snapshot is left as-is.
 # That cmin of the saved copy is the one written exception to grow-only. The next run reads targets/<tool>/corpus/
-# and its shard's state ref back from the private repo. Until the private corpus has files, a run also
-# seeds from the last public fuzz-corpus artifact (one-time fallback from before #104).
+# and its shard's state ref back from the private repo. No public artifact is ever read back.
 # Without the secret nothing is saved anywhere: no corpus, crash or state artifact is ever public.
 # Public artifacts: fuzz-summary-<shard> only (piece-N.json, counts). Public logs print counts only.
-# If any shard found new coverage in its last piece, the merge job starts the next chunk
-# (workflow_dispatch with the job's own token).
+# If the shards' last piece found at least MIN_NEW_COV (5) new coverage inputs, the merge job starts the
+# next chunk (workflow_dispatch with the job's own token, passing chunk + 1). The chain stops at
+# MAX_CHUNKS (4), on low coverage, and whenever the corpus secret is missing. A failed start is retried
+# once after 30 seconds, then its exit code and error go to the step summary and the step fails.
 #
 # Targeted mode: one shard, one short piece, seeded by the repo's [github_fuzz] targeted command with the
 # changed paths. It saves only the summary. A push picks full when a changed path starts with one of
@@ -91,6 +100,10 @@ on:
         description: "night setup: 18 jobs (8 C AFL shards, 6 compare, 4 Rust cargo-fuzz), same as the schedule"
         type: boolean
         default: false
+      chunk:
+        description: "chain position of this chunk, starting at 1 (the merge job passes chunk + 1)"
+        type: string
+        default: "1"
   schedule:
     - cron: "0 7 * * *"
 
@@ -109,6 +122,8 @@ env:
   NIGHT_C_SHARDS: "8"
   NIGHT_RUST_SHARDS: "4"
   NIGHT_COMPARE_SHARDS: "6"
+  MAX_CHUNKS: "4"
+  MIN_NEW_COV: "5"
 
 jobs:
   plan:
@@ -127,11 +142,11 @@ jobs:
       script: ${{ steps.index.outputs.script }}
       tool: ${{ steps.index.outputs.tool }}
       targeted: ${{ steps.index.outputs.targeted }}
-      corpus_run: ${{ steps.latest.outputs.run_id }}
       night: ${{ steps.pick.outputs.night }}
       role: ${{ steps.pick.outputs.role }}
       compare: ${{ steps.pick.outputs.compare }}
       rust: ${{ steps.pick.outputs.rust }}
+      corpus_repo: ${{ steps.index.outputs.corpus_repo }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,7 +159,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, re, sys, tomllib
+          import json, os, re, sys, tomllib
           with open("repo-index.toml", "rb") as f:
               idx = tomllib.load(f)
           fz = idx.get("github_fuzz")
@@ -171,6 +186,16 @@ jobs:
               sys.exit("repo-index.toml [github_fuzz] targeted must be one line")
           print(f"full_paths={json.dumps(full)}")
           print(f"targeted={targeted}")
+          corpus_repo = fz.get("corpus_repo")
+          if corpus_repo is None:
+              corpus_repo = os.environ["GITHUB_REPOSITORY"] + "-corpus"
+          else:
+              owner = os.environ["GITHUB_REPOSITORY"].split("/", 1)[0]
+              if not isinstance(corpus_repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+", corpus_repo):
+                  sys.exit("repo-index.toml [github_fuzz] corpus_repo must be <org>/<name>")
+              if corpus_repo.split("/", 1)[0].lower() != owner.lower() or corpus_repo.split("/", 1)[1] in (".", ".."):
+                  sys.exit("repo-index.toml [github_fuzz] corpus_repo must be in the same org as this repo")
+          print(f"corpus_repo={corpus_repo}")
           PY
 
       - name: Pick full or targeted
@@ -246,17 +271,6 @@ jobs:
           print(f"mode {mode}; {len(touched or [])} changed paths", file=sys.stderr)
           PY
 
-      - name: Find the latest corpus artifact
-        id: latest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-corpus&per_page=50" \
-            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          echo "latest corpus run: ${run_id:-none}"
-
   fuzz:
     needs: plan
     runs-on: ubuntu-24.04
@@ -278,8 +292,8 @@ jobs:
       FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
       FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
-      CORPUS_REPO: ${{ github.repository }}-corpus
-      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -291,7 +305,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.CORPUS_REPO }}
-          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
           path: _corpus
           persist-credentials: false
 
@@ -299,7 +313,7 @@ jobs:
         id: private
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -325,20 +339,10 @@ jobs:
             fi
           fi
 
-      - name: Download the last public corpus (one-time fallback)
-        if: needs.plan.outputs.corpus_run != '' && (steps.private.outputs.corpus_files == '' || steps.private.outputs.corpus_files == '0')
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fuzz-corpus
-          path: ${{ runner.temp }}/fuzz/prev
-          run-id: ${{ needs.plan.outputs.corpus_run }}
-          github-token: ${{ github.token }}
-
       - name: Use cached outside downloads
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           # darkcomb #137: cached outside downloads for the image builds.
@@ -525,8 +529,26 @@ jobs:
             fuzz-image sh "/repo/$FUZZ_SCRIPT" /out /seeds "$MINUTES" &
           pid=$!
           code=0
+          # Piece watchdog (#18): a resumed piece can run past AFL's limit, so stop the container
+          # MINUTES + 10 minutes after it starts, before the step's 35 minute timeout.
+          rm -f "$work/piece-$piece.watchdog"
+          limit=$(( (${MINUTES:-20} + 10) * 60 ))
+          (
+            sleep "$limit"
+            if kill -0 "$pid" 2>/dev/null; then
+              : > "$work/piece-$piece.watchdog"
+              echo "piece $piece: stopped by the piece watchdog"
+              docker stop -t 20 "$name" >/dev/null 2>&1 || true
+            fi
+          ) &
+          wpid=$!
           wait "$pid" || code=$?
           while kill -0 "$pid" 2>/dev/null; do wait "$pid" || code=$?; done
+          kill "$wpid" 2>/dev/null || true
+          wait "$wpid" 2>/dev/null || true
+          if [ -f "$work/piece-$piece.watchdog" ]; then
+            code=0
+          fi
           echo "piece $piece: fuzz script exit $code"
           PIECE
           cat > "$RUNNER_TEMP/fuzz-pack.sh" <<'PACK'
@@ -549,9 +571,13 @@ jobs:
             [ "$code" -le 1 ]
           fi
           new_cov=0
+          watchdog=false
+          if [ -f "$work/piece-$piece.watchdog" ] && [ ! -f "$out/piece-summary.json" ]; then watchdog=true; fi
           if [ -f "$out/piece-summary.json" ]; then
             cp "$out/piece-summary.json" "$work/pack/summaries/piece-$piece.json"
             new_cov=$(jq -r '.new_coverage_inputs' "$out/piece-summary.json")
+          elif [ "$watchdog" = true ]; then
+            printf '{"watchdog": true}\n' > "$work/pack/summaries/piece-$piece.json"
           fi
           echo "piece $piece: $new_cov new coverage inputs"
           {
@@ -559,6 +585,7 @@ jobs:
             echo "- new coverage inputs: $new_cov"
             echo "- corpus files: $(find "$work/seeds" -type f | wc -l)"
             echo "- crash and hang files: $(find "$work/crashes" -type f | wc -l)"
+            if [ "$watchdog" = true ]; then echo "- stopped by the piece watchdog"; fi
           } >> "$GITHUB_STEP_SUMMARY"
           PACK
           cat > "$RUNNER_TEMP/fuzz-save.sh" <<'SAVE'
@@ -621,7 +648,7 @@ jobs:
       - name: Save piece 1 to the private repo
         if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save1
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 1
@@ -629,7 +656,7 @@ jobs:
       - name: Retry the save of piece 1 (night)
         if: ${{ !cancelled() && steps.save1.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 1
 
       - name: Fuzz piece 2
@@ -656,7 +683,7 @@ jobs:
       - name: Save piece 2 to the private repo
         if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save2
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 2
@@ -664,7 +691,7 @@ jobs:
       - name: Retry the save of piece 2 (night)
         if: ${{ !cancelled() && steps.save2.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 2
 
       - name: Fuzz piece 3
@@ -691,7 +718,7 @@ jobs:
       - name: Save piece 3 to the private repo
         if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save3
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 3
@@ -699,7 +726,7 @@ jobs:
       - name: Retry the save of piece 3 (night)
         if: ${{ !cancelled() && steps.save3.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 3
 
       - name: Fuzz piece 4
@@ -726,7 +753,7 @@ jobs:
       - name: Save piece 4 to the private repo
         if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save4
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 4
@@ -734,7 +761,7 @@ jobs:
       - name: Retry the save of piece 4 (night)
         if: ${{ !cancelled() && steps.save4.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 4
 
       - name: Fuzz piece 5
@@ -761,7 +788,7 @@ jobs:
       - name: Save piece 5 to the private repo
         if: always() && steps.piece5.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save5
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 5
@@ -769,7 +796,7 @@ jobs:
       - name: Retry the save of piece 5 (night)
         if: ${{ !cancelled() && steps.save5.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 5
 
       - name: Fuzz piece 6
@@ -796,7 +823,7 @@ jobs:
       - name: Save piece 6 to the private repo
         if: always() && steps.piece6.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save6
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 6
@@ -804,7 +831,7 @@ jobs:
       - name: Retry the save of piece 6 (night)
         if: ${{ !cancelled() && steps.save6.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 6
 
       - name: Fuzz piece 7
@@ -831,7 +858,7 @@ jobs:
       - name: Save piece 7 to the private repo
         if: always() && steps.piece7.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save7
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 7
@@ -839,7 +866,7 @@ jobs:
       - name: Retry the save of piece 7 (night)
         if: ${{ !cancelled() && steps.save7.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 7
 
       - name: Fuzz piece 8
@@ -866,7 +893,7 @@ jobs:
       - name: Save piece 8 to the private repo
         if: always() && steps.piece8.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         id: save8
         continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 8
@@ -874,7 +901,7 @@ jobs:
       - name: Retry the save of piece 8 (night)
         if: ${{ !cancelled() && steps.save8.outcome == 'failure' }}
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 8
 
   compare:
@@ -892,8 +919,8 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
-      CORPUS_REPO: ${{ github.repository }}-corpus
-      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -905,14 +932,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.CORPUS_REPO }}
-          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
           path: _corpus
           persist-credentials: false
 
       - name: Use cached outside downloads
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           # darkcomb #137: cached outside downloads for the image builds.
@@ -1142,7 +1169,7 @@ jobs:
       - name: Save this compare shard to the private repo
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/compare"
@@ -1185,8 +1212,8 @@ jobs:
       PIECES: ${{ needs.plan.outputs.pieces }}
       MINUTES: ${{ needs.plan.outputs.minutes }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
-      CORPUS_REPO: ${{ github.repository }}-corpus
-      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
       # The patch-rs commit darkcomb's cargo-fuzz engine pins (darkcomb #121). GitHub's bee-hive-oss/patch-rs
       # holds the same fuzz/ tree under other commit ids, so a missing pin falls back to GitHub main
       # only when its fuzz/ tree is the pinned tree.
@@ -1204,14 +1231,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.CORPUS_REPO }}
-          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
           path: _corpus
           persist-credentials: false
 
       - name: Seed this Rust shard from the private corpus
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/rust"
@@ -1281,7 +1308,7 @@ jobs:
       - name: Run cargo-fuzz pieces and save each to the private repo
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/rust"
@@ -1355,8 +1382,8 @@ jobs:
       FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
       FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
-      CORPUS_REPO: ${{ github.repository }}-corpus
-      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1368,14 +1395,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.CORPUS_REPO }}
-          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
           path: _corpus
           persist-credentials: false
 
       - name: Fetch the shard saves
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -1455,7 +1482,7 @@ jobs:
       - name: Use cached outside downloads
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           # darkcomb #137: cached outside downloads for the image builds.
@@ -1694,7 +1721,7 @@ jobs:
       - name: Publish to the private repo
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
-          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -1860,8 +1887,56 @@ jobs:
           done
           echo "state refs: $(find "$work/states" -name '*.tar.gz' | wc -l)"
 
+      - name: Clean up old run refs
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        continue-on-error: true
+        env:
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          # fj-gh-sync #20: drop leftover per-run refs of older runs. Keeps this run's refs and every
+          # ref of the newest 3 run ids. Never touches refs/fuzz/state/* or main.
+          repo="$RUNNER_TEMP/corpus-repo"
+          [ -d "$repo/.git" ] || repo="$GITHUB_WORKSPACE/_corpus"
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          url=$(git -C "$repo" remote get-url origin)
+          mapfile -t all < <(git ls-remote "$url" 'refs/fuzz/*' | awk '{print $2}')
+          declare -A seen=()
+          found=0
+          for ref in "${all[@]}"; do
+            case "$ref" in refs/fuzz/state/*) continue ;; esac
+            rest=${ref#refs/fuzz/}
+            run=${rest%%/*}
+            [[ "$run" =~ ^[0-9]+$ ]] || continue
+            [ "$rest" != "$run" ] || continue
+            seen[$run]=1
+            found=$((found + 1))
+          done
+          declare -A keep=()
+          keep[$GITHUB_RUN_ID]=1
+          while IFS= read -r run; do
+            [ -n "$run" ] && keep[$run]=1
+          done < <(printf '%s\n' "${!seen[@]}" | sort -n | tail -n 3)
+          deleted=0
+          for ref in "${all[@]}"; do
+            case "$ref" in refs/fuzz/state/*) continue ;; esac
+            rest=${ref#refs/fuzz/}
+            run=${rest%%/*}
+            [[ "$run" =~ ^[0-9]+$ ]] || continue
+            [ "$rest" != "$run" ] || continue
+            if [ -z "${keep[$run]:-}" ]; then
+              if git push -q "$url" --delete "$ref"; then deleted=$((deleted + 1)); fi
+            fi
+          done
+          echo "run refs found: $found; run refs deleted: $deleted"
+
       - name: Decide the next chunk
         id: next
+        env:
+          CHUNK: ${{ inputs.chunk }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
@@ -1872,19 +1947,68 @@ jobs:
           fi
           if [ -n "$files" ]; then
             # shellcheck disable=SC2086
-            new_cov=$(jq -s 'map(.new_coverage_inputs) | add // 0' $files)
+            new_cov=$(jq -s 'map(.new_coverage_inputs // 0) | add // 0' $files)
           fi
-          keep_going=false
-          if [ "$new_cov" -gt 0 ]; then keep_going=true; fi
+          chunk=${CHUNK:-1}
+          [[ "$chunk" =~ ^[0-9]+$ ]] || chunk=1
+          max=${MAX_CHUNKS:-4}
+          min=${MIN_NEW_COV:-5}
+          keep_going=true
+          reason=continue
+          if [ "${HAS_CORPUS_TOKEN:-}" != true ]; then
+            keep_going=false
+            reason="no secret"
+          elif [ "$chunk" -ge "$max" ]; then
+            keep_going=false
+            reason=cap
+          elif [ "$new_cov" -lt "$min" ]; then
+            keep_going=false
+            reason="low coverage"
+          fi
           echo "keep_going=$keep_going" >> "$GITHUB_OUTPUT"
-          echo "last piece: $new_cov new coverage inputs across shards; next chunk: $keep_going"
+          echo "next_chunk=$((chunk + 1))" >> "$GITHUB_OUTPUT"
+          echo "last piece: $new_cov new coverage inputs across shards; chunk $chunk of $max; next chunk: $keep_going ($reason)"
+          {
+            echo "### Next chunk"
+            echo "- chunk: $chunk of $max"
+            echo "- new coverage inputs in the last piece: $new_cov (minimum $min)"
+            echo "- next chunk: $keep_going ($reason)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Start the next chunk
         if: success() && steps.next.outputs.keep_going == 'true' && env.NIGHT != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.repository.default_branch }}
+          NEXT_CHUNK: ${{ steps.next.outputs.next_chunk }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           workflow=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
-          gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$REF"
+          [ -n "${GH_TOKEN:-}" ] && echo "::add-mask::$GH_TOKEN"
+          err="$RUNNER_TEMP/next-chunk.err"
+          code=0
+          gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$REF" -f mode=full -f chunk="${NEXT_CHUNK:-2}" 2>"$err" || code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "starting the next chunk failed (exit $code); retrying once in 30 seconds"
+            sleep "${CHAIN_RETRY_SLEEP:-30}"
+            code=0
+            gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$REF" -f mode=full -f chunk="${NEXT_CHUNK:-2}" 2>"$err" || code=$?
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "next chunk: true (started) chunk ${NEXT_CHUNK:-2}"
+            echo "- next chunk: true (started) chunk ${NEXT_CHUNK:-2}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### Starting the next chunk failed"
+            echo "- exit code: $code"
+            echo "- last error lines:"
+            echo '```'
+            tail -n 20 "$err" | while IFS= read -r line; do
+              if [ -n "${GH_TOKEN:-}" ]; then line=${line//"$GH_TOKEN"/***}; fi
+              printf '%s\n' "$line"
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "starting the next chunk failed (exit $code)" >&2
+          exit "$code"

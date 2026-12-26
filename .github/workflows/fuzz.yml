@@ -10,22 +10,23 @@ name: Fuzz
 # Store (darkcomb #104): the private repo <this repo>-corpus (bee-hive-oss/darkcomb-corpus), written with
 # the fine-grained token in the DARKCOMB_CORPUS_TOKEN secret (contents read and write on that repo only).
 # This repo's own job permissions stay read-only. The token is only used by git on the runner, never inside
-# a fuzz container. Layout on its main: <tool>/corpus/ (the cmin'd corpus, files named by content hash),
-# <tool>/crashes/ (crash and hang inputs, grow-only, never cmin'd), <tool>/coverage/ (latest gcov and
-# optional grouped report from one replay of the cmin'd union), <tool>/coverage-findings/ (inputs the
-# coverage replay skipped, grow-only, never public), shared/. <tool> is the declared script's
-# name without -fuzz.sh (gnu-patch).
+# a fuzz container. Layout on its main (darkcomb #122): targets/<tool>/corpus/ (the cmin'd corpus, files
+# named by content hash), targets/<tool>/crashes/ (crash and hang inputs, grow-only, never cmin'd),
+# targets/<tool>/coverage/ (latest gcov and optional grouped report from one replay of the cmin'd union),
+# targets/<tool>/coverage-findings/ (inputs the coverage replay skipped, grow-only, never public),
+# targets/<tool>/divergences/, targets/<tool>/dict/, targets/<tool>/known.toml, shared/. <tool> is
+# [github_fuzz] tool, or the declared script's name without -fuzz.sh and without a leading gnu- (patch).
 # After every piece, finished, failed or timed out (only a skipped piece is not saved), the shard force-
-# updates refs/fuzz/<run>/shard-<N> in the private repo with its corpus, crashes and AFL state tar
+# updates refs/fuzz/<run>/<tool>/shard-<N> in the private repo with its corpus, crashes and AFL state tar
 # (crashes/ and hangs/ left out of the tar). Shards never touch main, so five jobs cannot conflict.
 # The merge job, the only writer of main, unions main's corpus with the shard corpora (grow-only: it refuses
 # a result smaller than any input), runs the script with FUZZ_MODE=cmin on that union, then once replays
 # the cmin'd union through the coverage build, commits the cmin'd corpus, the new crash files, the
 # coverage snapshot and any new coverage findings to main, keeps one single-commit state ref per shard at
-# refs/fuzz/state/shard-<N> (outside main's history, so main stays small), and deletes the run's refs.
+# refs/fuzz/state/<tool>/shard-<N> (outside main's history, so main stays small), and deletes the run's refs.
 # If the replay script or coverage image is missing, or replay fails, corpus and crashes are still
 # published and the previous coverage snapshot is left as-is.
-# That cmin of the saved copy is the one written exception to grow-only. The next run reads <tool>/corpus/
+# That cmin of the saved copy is the one written exception to grow-only. The next run reads targets/<tool>/corpus/
 # and its shard's state ref back from the private repo. Until the private corpus has files, a run also
 # seeds from the last public fuzz-corpus artifact (one-time fallback from before #104).
 # Without the secret nothing is saved anywhere: no corpus, crash or state artifact is ever public.
@@ -40,6 +41,36 @@ name: Fuzz
 # always start either mode by hand.
 #
 # No Actions cache and no third store. No write access to this repo's contents.
+#
+# Download cache (darkcomb #137): before each image build (C fuzz shards, compare shards, and the merge
+# job's fuzz and coverage images) the job reads the [[downloads]] list in targets/<tool>/settings.toml in
+# the private corpus, takes each saved copy from the assets of the "download-cache" release on that repo,
+# checks its SHA256, and puts it in .download-cache/ in the build context. Release assets are not git
+# objects, so the Forgejo pull mirror never copies them to Levo. A missing copy is fetched from its
+# outside URL once, checked, and saved as a release asset. A copy that fails its SHA256 check fails the job.
+#
+# Night schedule (darkcomb #120): once a night (schedule, or workflow_dispatch with night = true) the run
+# uses 18 of the 20 free concurrent jobs and leaves 2 free for push runs and other repos:
+# 8 C AFL jobs on GNU patch, 6 compare jobs (GNU patch against patch-rs on the shared corpus, #119), and
+# 4 Rust cargo-fuzz jobs for patch-rs (#121, fj-gh-sync #31), rust-1 to rust-4. Every job starts from the
+# same targets/<tool>/corpus on
+# private main. Night refs are refs/fuzz/<run>/<tool>/<role>-N and refs/fuzz/state/<tool>/<role>-N with
+# role c, compare or rust; push runs keep role shard, so the two never write the same state ref.
+# Night runs use the concurrency group fuzz-night and push runs fuzz-chain, so neither cancels or
+# replaces the other. The night window is NIGHT_PIECES (8) pieces of PIECE_MINUTES (20) = 160 minutes of
+# AFL, in a job capped at 320 minutes, inside GitHub's 6-hour (360 minute) per-job cap with room for
+# setup, image builds and saves. Night runs never chain a next chunk.
+# A C shard's save that fails is retried 3 times; if it still fails the shard fails, so a night never
+# merges without that shard's corpus.
+#
+# Rust shards (fj-gh-sync #31): each nightly Rust shard builds patch-rs's cargo-fuzz target `patch` with
+# nightly Rust and cargo-fuzz in a rust:nightly-slim image, seeds it from targets/<tool>/corpus/ plus its
+# own saved corpus at refs/fuzz/state/<tool>/rust-N, and runs NIGHT_PIECES pieces of PIECE_MINUTES. After
+# each piece it force-updates refs/fuzz/<run>/<tool>/rust-N with its corpus, its crash artifacts and its
+# corpus as state. A Rust panic is a crash: libFuzzer writes the input and stops, so a piece can end
+# early and the next piece starts again from the grown corpus. The merge job unions the Rust corpora
+# with the C corpora before cmin, adds the Rust crash files to targets/<tool>/crashes/, and keeps
+# refs/fuzz/state/<tool>/rust-N.
 
 on:
   push:
@@ -56,17 +87,28 @@ on:
         description: "targeted only: changed paths, separated by spaces"
         type: string
         default: ""
+      night:
+        description: "night setup: 18 jobs (8 C AFL shards, 6 compare, 4 Rust cargo-fuzz), same as the schedule"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 7 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: fuzz-chain
+  group: ${{ (github.event_name == 'schedule' || inputs.night == true) && 'fuzz-night' || 'fuzz-chain' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   PIECE_MINUTES: "20"
   TARGETED_MINUTES: "10"
+  NIGHT_PIECES: "8"
+  NIGHT_C_SHARDS: "8"
+  NIGHT_RUST_SHARDS: "4"
+  NIGHT_COMPARE_SHARDS: "6"
 
 jobs:
   plan:
@@ -86,6 +128,10 @@ jobs:
       tool: ${{ steps.index.outputs.tool }}
       targeted: ${{ steps.index.outputs.targeted }}
       corpus_run: ${{ steps.latest.outputs.run_id }}
+      night: ${{ steps.pick.outputs.night }}
+      role: ${{ steps.pick.outputs.role }}
+      compare: ${{ steps.pick.outputs.compare }}
+      rust: ${{ steps.pick.outputs.rust }}
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,6 +157,9 @@ jobs:
                   sys.exit(f"repo-index.toml [github_fuzz] {key} must be a plain relative path")
               print(f"{key}={val}")
           tool = fz["script"].rsplit("/", 1)[-1].removesuffix(".sh").removesuffix("-fuzz")
+          tool = fz.get("tool", tool.removeprefix("gnu-"))  # targets/<tool>/ in the private corpus (darkcomb #122)
+          if not isinstance(tool, str):
+              sys.exit("repo-index.toml [github_fuzz] tool must be a string")
           if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tool):
               sys.exit("repo-index.toml [github_fuzz] script name gives no usable tool folder")
           print(f"tool={tool}")
@@ -133,6 +182,11 @@ jobs:
           BEFORE: ${{ github.event.before }}
           FULL_PATHS: ${{ steps.index.outputs.full_paths }}
           TARGETED: ${{ steps.index.outputs.targeted }}
+          INPUT_NIGHT: ${{ inputs.night }}
+          NIGHT_PIECES: ${{ env.NIGHT_PIECES }}
+          NIGHT_C_SHARDS: ${{ env.NIGHT_C_SHARDS }}
+          NIGHT_COMPARE_SHARDS: ${{ env.NIGHT_COMPARE_SHARDS }}
+          NIGHT_RUST_SHARDS: ${{ env.NIGHT_RUST_SHARDS }}
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -160,6 +214,27 @@ jobs:
                   mode = "targeted"
           if mode not in ("full", "targeted"):
               sys.exit(f"unknown mode {mode!r}")
+          night = os.environ["EVENT"] == "schedule" or (
+              os.environ["EVENT"] == "workflow_dispatch" and os.environ.get("INPUT_NIGHT") == "true")
+          if night:
+              mode = "full"
+          print(f"night={'true' if night else 'false'}")
+          print(f"role={'c' if night else 'shard'}")
+          if night:
+              c = int(os.environ["NIGHT_C_SHARDS"])
+              cmp_ = int(os.environ["NIGHT_COMPARE_SHARDS"])
+              rust = int(os.environ["NIGHT_RUST_SHARDS"])
+              print(f"shards={json.dumps(list(range(1, c + 1)))}")
+              print(f"compare={json.dumps(list(range(1, cmp_ + 1)))}")
+              print(f"rust={json.dumps(list(range(1, rust + 1)))}")
+              print(f"pieces={int(os.environ['NIGHT_PIECES'])}")
+              print(f"minutes={os.environ['PIECE_MINUTES']}")
+              print(f"mode={mode}")
+              print("touched=[]")
+              print(f"night: {c} C shards, {cmp_} compare jobs, {rust} Rust cargo-fuzz shards", file=sys.stderr)
+              sys.exit(0)
+          print("compare=[]")
+          print("rust=[]")
           if mode == "targeted" and not targeted_cmd:
               sys.exit("targeted mode needs [github_fuzz] targeted in repo-index.toml")
           full = mode == "full"
@@ -185,7 +260,7 @@ jobs:
   fuzz:
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: ${{ needs.plan.outputs.night == 'true' && 320 || 180 }}
     permissions:
       contents: read
       actions: read
@@ -198,6 +273,8 @@ jobs:
       PIECES: ${{ needs.plan.outputs.pieces }}
       MINUTES: ${{ needs.plan.outputs.minutes }}
       SHARD: ${{ matrix.shard }}
+      FUZZ_ROLE: ${{ needs.plan.outputs.role }}
+      NIGHT: ${{ needs.plan.outputs.night }}
       FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
       FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
@@ -229,8 +306,8 @@ jobs:
           repo="$RUNNER_TEMP/corpus-repo"
           mkdir -p "$work/prev" "$work/state-in"
           mv "$GITHUB_WORKSPACE/_corpus" "$repo"
-          if [ -d "$repo/$FUZZ_TOOL/corpus" ]; then
-            cp -a "$repo/$FUZZ_TOOL/corpus/." "$work/prev/"
+          if [ -d "$repo/targets/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/targets/$FUZZ_TOOL/corpus/." "$work/prev/"
           fi
           n=$(find "$work/prev" -type f | wc -l)
           echo "corpus_files=$n" >> "$GITHUB_OUTPUT"
@@ -240,7 +317,7 @@ jobs:
             echo "::add-mask::$b64"
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-            if git -C "$repo" fetch -q --depth=1 origin "refs/fuzz/state/shard-$SHARD" 2>/dev/null; then
+            if git -C "$repo" fetch -q --depth=1 origin "refs/fuzz/state/$FUZZ_TOOL/${FUZZ_ROLE:-shard}-$SHARD" 2>/dev/null; then
               git -C "$repo" show FETCH_HEAD:state.tar.gz > "$work/state-in/state.tar.gz"
               echo "saved state for shard $SHARD: restored"
             else
@@ -257,6 +334,149 @@ jobs:
           path: ${{ runner.temp }}/fuzz/prev
           run-id: ${{ needs.plan.outputs.corpus_run }}
           github-token: ${{ github.token }}
+
+      - name: Use cached outside downloads
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          # darkcomb #137: cached outside downloads for the image builds.
+          # Each tool's targets/<tool>/settings.toml in the private corpus lists its [[downloads]]
+          # (name, version, url, sha256, optional fallback_url). The saved copies are assets of the
+          # "download-cache" release on the private corpus repo. Release assets are not git objects,
+          # so the Forgejo pull mirror on Levo never copies them. Every copy is SHA256-checked here,
+          # and the image checks the same pin again. A saved copy that fails its check fails the job.
+          # Only a missing copy (first run or a version bump) is fetched from the outside site, then saved.
+          # Verified copies go to .download-cache/ in the build context. The token is never printed.
+          mkdir -p .download-cache
+          repo=""
+          for cand in "$RUNNER_TEMP/corpus-repo" "$GITHUB_WORKSPACE/_corpus"; do
+            if [ -d "$cand/targets" ]; then repo=$cand; break; fi
+          done
+          settings=""
+          if [ -n "$repo" ]; then settings="$repo/targets/${FUZZ_TOOL:-patch}/settings.toml"; fi
+          if [ -z "$settings" ] || [ ! -f "$settings" ]; then
+            echo "download cache: no settings for ${FUZZ_TOOL:-patch}; image builds fetch outside as before"
+            exit 0
+          fi
+          python3 - "$settings" "$GITHUB_WORKSPACE/.download-cache" <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys, tomllib, urllib.error, urllib.parse, urllib.request
+
+          settings, dest = sys.argv[1], sys.argv[2]
+          with open(settings, "rb") as f:
+              downloads = tomllib.load(f).get("downloads", [])
+          if not downloads:
+              print("download cache: no downloads listed in settings; image builds fetch outside as before")
+              sys.exit(0)
+
+          api = os.environ.get("DOWNLOAD_CACHE_API", "https://api.github.com").rstrip("/")
+          uploads = os.environ.get("DOWNLOAD_CACHE_UPLOADS", "https://uploads.github.com").rstrip("/")
+          corpus = os.environ["CORPUS_REPO"]
+          token = os.environ.get("CORPUS_TOKEN", "")
+          tag = "download-cache"
+
+          def request(url, method="GET", data=None, accept="application/vnd.github+json", ctype=None):
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Accept", accept)
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if token:
+                  req.add_header("Authorization", "Bearer " + token)
+              if ctype:
+                  req.add_header("Content-Type", ctype)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def fail(msg):
+              print("download cache: " + msg, file=sys.stderr)
+              sys.exit(1)
+
+          state = {"release": None}
+          status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+          if status == 200:
+              state["release"] = json.loads(body)
+          elif status != 404:
+              fail(f"cannot read the {tag} release (HTTP {status})")
+          assets = {a["name"]: a for a in (state["release"] or {}).get("assets", [])}
+
+          def save(name, path):
+              if state["release"] is None:
+                  payload = json.dumps({"tag_name": tag, "name": "Download cache (darkcomb #137)",
+                                        "body": "Saved copies of outside downloads for fuzz image builds. "
+                                                "Each file is SHA256-checked against targets/<tool>/settings.toml."}).encode()
+                  status, body = request(f"{api}/repos/{corpus}/releases", "POST", payload, ctype="application/json")
+                  if status == 201:
+                      state["release"] = json.loads(body)
+                  else:
+                      status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+                      if status != 200:
+                          print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+                          return
+                      state["release"] = json.loads(body)
+              with open(path, "rb") as f:
+                  data = f.read()
+              url = f"{uploads}/repos/{corpus}/releases/{state['release']['id']}/assets?name={urllib.parse.quote(name)}"
+              status, _ = request(url, "POST", data, ctype="application/octet-stream")
+              if status == 201:
+                  print(f"download cache: {name}: saved to the {tag} release")
+              elif status == 422:
+                  print(f"download cache: {name}: already saved by another job")
+              else:
+                  print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+
+          def fetch_outside(d, path):
+              urls = [d["url"]] + ([d["fallback_url"]] if d.get("fallback_url") else [])
+              for url in urls:
+                  for attempt in range(1, 5):
+                      r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", path, url])
+                      if r.returncode == 0:
+                          return url
+              return None
+
+          hits = fetched = 0
+          for d in downloads:
+              name, want = d["name"], d["sha256"].lower()
+              if "/" in name or name in (".", ".."):
+                  fail(f"bad download name {name!r}")
+              out = os.path.join(dest, name)
+              if name in assets:
+                  status, body = request(f"{api}/repos/{corpus}/releases/assets/{assets[name]['id']}",
+                                         accept="application/octet-stream")
+                  if status != 200:
+                      fail(f"{name}: cannot read the saved copy (HTTP {status})")
+                  with open(out, "wb") as f:
+                      f.write(body)
+                  got = sha256(out)
+                  if got != want:
+                      os.remove(out)
+                      fail(f"{name}: saved copy fails its SHA256 check (got {got}, settings say {want})")
+                  hits += 1
+                  print(f"download cache: {name} ({d.get('version', '?')}): saved copy, SHA256 ok, no outside download")
+                  continue
+              tmp = out + ".part"
+              url = fetch_outside(d, tmp)
+              if url is None:
+                  fail(f"{name}: no saved copy and every outside download failed")
+              got = sha256(tmp)
+              if got != want:
+                  os.remove(tmp)
+                  fail(f"{name}: outside download fails its SHA256 check (got {got}, settings say {want})")
+              shutil.move(tmp, out)
+              fetched += 1
+              print(f"download cache: {name} ({d.get('version', '?')}): no saved copy yet, fetched from {url}, SHA256 ok")
+              save(name, out)
+          print(f"download cache: {hits} from saved copies, {fetched} fetched from outside")
+          PY
 
       - name: Build the fuzz image
         run: |
@@ -360,9 +580,23 @@ jobs:
           git -C "$push" add -A
           git -C "$push" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
             commit -q --allow-empty -m "run $GITHUB_RUN_ID shard $SHARD piece $piece"
-          git -C "$push" push -q --force "$url" "HEAD:refs/fuzz/$GITHUB_RUN_ID/shard-$SHARD"
+          git -C "$push" push -q --force "$url" "HEAD:refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/${FUZZ_ROLE:-shard}-$SHARD"
           echo "piece $piece: saved $(find "$push/corpus" -type f | wc -l) corpus files and $(find "$push/crashes" -type f | wc -l) crash and hang files to the private repo"
           SAVE
+          cat > "$RUNNER_TEMP/fuzz-retry-save.sh" <<'RETRY'
+          set -uo pipefail
+          piece=$1
+          for try in 1 2 3; do
+            sleep $((try * 10))
+            if bash "$RUNNER_TEMP/fuzz-save.sh" "$piece"; then
+              echo "piece $piece: save retry $try ok"
+              exit 0
+            fi
+            echo "piece $piece: save retry $try failed"
+          done
+          echo "piece $piece: could not save to the private repo" >&2
+          exit 1
+          RETRY
 
       - name: Fuzz piece 1
         id: piece1
@@ -386,10 +620,17 @@ jobs:
 
       - name: Save piece 1 to the private repo
         if: always() && steps.piece1.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
-        continue-on-error: true
         env:
           CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save1
+        continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 1
+
+      - name: Retry the save of piece 1 (night)
+        if: ${{ !cancelled() && steps.save1.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 1
 
       - name: Fuzz piece 2
         id: piece2
@@ -414,10 +655,17 @@ jobs:
 
       - name: Save piece 2 to the private repo
         if: always() && steps.piece2.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
-        continue-on-error: true
         env:
           CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save2
+        continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 2
+
+      - name: Retry the save of piece 2 (night)
+        if: ${{ !cancelled() && steps.save2.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 2
 
       - name: Fuzz piece 3
         id: piece3
@@ -442,10 +690,17 @@ jobs:
 
       - name: Save piece 3 to the private repo
         if: always() && steps.piece3.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
-        continue-on-error: true
         env:
           CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save3
+        continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 3
+
+      - name: Retry the save of piece 3 (night)
+        if: ${{ !cancelled() && steps.save3.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 3
 
       - name: Fuzz piece 4
         id: piece4
@@ -470,13 +725,624 @@ jobs:
 
       - name: Save piece 4 to the private repo
         if: always() && steps.piece4.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
-        continue-on-error: true
         env:
           CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save4
+        continue-on-error: ${{ env.NIGHT != 'true' }}
         run: bash "$RUNNER_TEMP/fuzz-save.sh" 4
 
+      - name: Retry the save of piece 4 (night)
+        if: ${{ !cancelled() && steps.save4.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 4
+
+      - name: Fuzz piece 5
+        id: piece5
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 5 }}
+        timeout-minutes: 35
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 5
+
+      - name: Pack piece 5
+        if: always() && steps.piece5.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 5
+
+      - name: Upload the summary after piece 5
+        if: always() && steps.piece5.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Save piece 5 to the private repo
+        if: always() && steps.piece5.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save5
+        continue-on-error: ${{ env.NIGHT != 'true' }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 5
+
+      - name: Retry the save of piece 5 (night)
+        if: ${{ !cancelled() && steps.save5.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 5
+
+      - name: Fuzz piece 6
+        id: piece6
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 6 }}
+        timeout-minutes: 35
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 6
+
+      - name: Pack piece 6
+        if: always() && steps.piece6.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 6
+
+      - name: Upload the summary after piece 6
+        if: always() && steps.piece6.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Save piece 6 to the private repo
+        if: always() && steps.piece6.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save6
+        continue-on-error: ${{ env.NIGHT != 'true' }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 6
+
+      - name: Retry the save of piece 6 (night)
+        if: ${{ !cancelled() && steps.save6.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 6
+
+      - name: Fuzz piece 7
+        id: piece7
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 7 }}
+        timeout-minutes: 35
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 7
+
+      - name: Pack piece 7
+        if: always() && steps.piece7.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 7
+
+      - name: Upload the summary after piece 7
+        if: always() && steps.piece7.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Save piece 7 to the private repo
+        if: always() && steps.piece7.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save7
+        continue-on-error: ${{ env.NIGHT != 'true' }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 7
+
+      - name: Retry the save of piece 7 (night)
+        if: ${{ !cancelled() && steps.save7.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 7
+
+      - name: Fuzz piece 8
+        id: piece8
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 8 }}
+        timeout-minutes: 35
+        run: bash "$RUNNER_TEMP/fuzz-piece.sh" 8
+
+      - name: Pack piece 8
+        if: always() && steps.piece8.outcome != 'skipped'
+        run: bash "$RUNNER_TEMP/fuzz-pack.sh" 8
+
+      - name: Upload the summary after piece 8
+        if: always() && steps.piece8.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-summary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fuzz/pack/summaries
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
+
+      - name: Save piece 8 to the private repo
+        if: always() && steps.piece8.outcome != 'skipped' && env.MODE == 'full' && env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        id: save8
+        continue-on-error: ${{ env.NIGHT != 'true' }}
+        run: bash "$RUNNER_TEMP/fuzz-save.sh" 8
+
+      - name: Retry the save of piece 8 (night)
+        if: ${{ !cancelled() && steps.save8.outcome == 'failure' }}
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 8
+
+  compare:
+    needs: plan
+    if: ${{ needs.plan.outputs.night == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 320
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.compare) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      COMPARE_SHARDS: ${{ env.NIGHT_COMPARE_SHARDS }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ github.repository }}-corpus
+      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
+
+      - name: Use cached outside downloads
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          # darkcomb #137: cached outside downloads for the image builds.
+          # Each tool's targets/<tool>/settings.toml in the private corpus lists its [[downloads]]
+          # (name, version, url, sha256, optional fallback_url). The saved copies are assets of the
+          # "download-cache" release on the private corpus repo. Release assets are not git objects,
+          # so the Forgejo pull mirror on Levo never copies them. Every copy is SHA256-checked here,
+          # and the image checks the same pin again. A saved copy that fails its check fails the job.
+          # Only a missing copy (first run or a version bump) is fetched from the outside site, then saved.
+          # Verified copies go to .download-cache/ in the build context. The token is never printed.
+          mkdir -p .download-cache
+          repo=""
+          for cand in "$RUNNER_TEMP/corpus-repo" "$GITHUB_WORKSPACE/_corpus"; do
+            if [ -d "$cand/targets" ]; then repo=$cand; break; fi
+          done
+          settings=""
+          if [ -n "$repo" ]; then settings="$repo/targets/${FUZZ_TOOL:-patch}/settings.toml"; fi
+          if [ -z "$settings" ] || [ ! -f "$settings" ]; then
+            echo "download cache: no settings for ${FUZZ_TOOL:-patch}; image builds fetch outside as before"
+            exit 0
+          fi
+          python3 - "$settings" "$GITHUB_WORKSPACE/.download-cache" <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys, tomllib, urllib.error, urllib.parse, urllib.request
+
+          settings, dest = sys.argv[1], sys.argv[2]
+          with open(settings, "rb") as f:
+              downloads = tomllib.load(f).get("downloads", [])
+          if not downloads:
+              print("download cache: no downloads listed in settings; image builds fetch outside as before")
+              sys.exit(0)
+
+          api = os.environ.get("DOWNLOAD_CACHE_API", "https://api.github.com").rstrip("/")
+          uploads = os.environ.get("DOWNLOAD_CACHE_UPLOADS", "https://uploads.github.com").rstrip("/")
+          corpus = os.environ["CORPUS_REPO"]
+          token = os.environ.get("CORPUS_TOKEN", "")
+          tag = "download-cache"
+
+          def request(url, method="GET", data=None, accept="application/vnd.github+json", ctype=None):
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Accept", accept)
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if token:
+                  req.add_header("Authorization", "Bearer " + token)
+              if ctype:
+                  req.add_header("Content-Type", ctype)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def fail(msg):
+              print("download cache: " + msg, file=sys.stderr)
+              sys.exit(1)
+
+          state = {"release": None}
+          status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+          if status == 200:
+              state["release"] = json.loads(body)
+          elif status != 404:
+              fail(f"cannot read the {tag} release (HTTP {status})")
+          assets = {a["name"]: a for a in (state["release"] or {}).get("assets", [])}
+
+          def save(name, path):
+              if state["release"] is None:
+                  payload = json.dumps({"tag_name": tag, "name": "Download cache (darkcomb #137)",
+                                        "body": "Saved copies of outside downloads for fuzz image builds. "
+                                                "Each file is SHA256-checked against targets/<tool>/settings.toml."}).encode()
+                  status, body = request(f"{api}/repos/{corpus}/releases", "POST", payload, ctype="application/json")
+                  if status == 201:
+                      state["release"] = json.loads(body)
+                  else:
+                      status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+                      if status != 200:
+                          print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+                          return
+                      state["release"] = json.loads(body)
+              with open(path, "rb") as f:
+                  data = f.read()
+              url = f"{uploads}/repos/{corpus}/releases/{state['release']['id']}/assets?name={urllib.parse.quote(name)}"
+              status, _ = request(url, "POST", data, ctype="application/octet-stream")
+              if status == 201:
+                  print(f"download cache: {name}: saved to the {tag} release")
+              elif status == 422:
+                  print(f"download cache: {name}: already saved by another job")
+              else:
+                  print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+
+          def fetch_outside(d, path):
+              urls = [d["url"]] + ([d["fallback_url"]] if d.get("fallback_url") else [])
+              for url in urls:
+                  for attempt in range(1, 5):
+                      r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", path, url])
+                      if r.returncode == 0:
+                          return url
+              return None
+
+          hits = fetched = 0
+          for d in downloads:
+              name, want = d["name"], d["sha256"].lower()
+              if "/" in name or name in (".", ".."):
+                  fail(f"bad download name {name!r}")
+              out = os.path.join(dest, name)
+              if name in assets:
+                  status, body = request(f"{api}/repos/{corpus}/releases/assets/{assets[name]['id']}",
+                                         accept="application/octet-stream")
+                  if status != 200:
+                      fail(f"{name}: cannot read the saved copy (HTTP {status})")
+                  with open(out, "wb") as f:
+                      f.write(body)
+                  got = sha256(out)
+                  if got != want:
+                      os.remove(out)
+                      fail(f"{name}: saved copy fails its SHA256 check (got {got}, settings say {want})")
+                  hits += 1
+                  print(f"download cache: {name} ({d.get('version', '?')}): saved copy, SHA256 ok, no outside download")
+                  continue
+              tmp = out + ".part"
+              url = fetch_outside(d, tmp)
+              if url is None:
+                  fail(f"{name}: no saved copy and every outside download failed")
+              got = sha256(tmp)
+              if got != want:
+                  os.remove(tmp)
+                  fail(f"{name}: outside download fails its SHA256 check (got {got}, settings say {want})")
+              shutil.move(tmp, out)
+              fetched += 1
+              print(f"download cache: {name} ({d.get('version', '?')}): no saved copy yet, fetched from {url}, SHA256 ok")
+              save(name, out)
+          print(f"download cache: {hits} from saved copies, {fetched} fetched from outside")
+          PY
+
+      - name: Build the compare image
+        run: |
+          set -euo pipefail
+          # GNU patch 2.8.1 (plain) and patch-rs at the commit darkcomb records, in patch-rs's own image.
+          git clone -q https://github.com/bee-hive-oss/patch-rs "$RUNNER_TEMP/patch-rs"
+          commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["patch_rs_commit"])' results/patch/rust-coverage-summary.json)
+          if ! git -C "$RUNNER_TEMP/patch-rs" cat-file -e "$commit^{commit}" 2>/dev/null; then
+            echo "recorded patch-rs commit is not on GitHub; using patch-rs main"
+            commit=$(git -C "$RUNNER_TEMP/patch-rs" rev-parse HEAD)
+          fi
+          git -C "$RUNNER_TEMP/patch-rs" checkout -q --detach "$commit"
+          echo "patch-rs commit: $commit"
+          # darkcomb #137: when the cached GNU patch tarball is in place, build a copy of patch-rs's
+          # Containerfile that copies it in instead of downloading it. patch-rs itself is not changed.
+          cmp_cf="$RUNNER_TEMP/patch-rs/Containerfile"
+          cached="$GITHUB_WORKSPACE/.download-cache/patch-2.8.1.tar.gz"
+          if [ -f "$cached" ] && grep -qF 'curl -fsSL -o /tmp/patch.tar.gz "https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz"' "$cmp_cf"; then
+            mkdir -p "$RUNNER_TEMP/patch-rs/.download-cache"
+            cp "$cached" "$RUNNER_TEMP/patch-rs/.download-cache/patch-2.8.1.tar.gz"
+            cmp_cf="$RUNNER_TEMP/Containerfile.compare-cached"
+            awk '{ print } !done && /^ARG PATCH_SHA256=/ { print "COPY .download-cache/patch-2.8.1.tar.gz /tmp/patch.tar.gz"; done=1 }' \
+              "$RUNNER_TEMP/patch-rs/Containerfile" \
+              | sed 's|curl -fsSL -o /tmp/patch.tar.gz "https://ftpmirror.gnu.org/gnu/patch/patch-${PATCH_VERSION}.tar.gz"|test -s /tmp/patch.tar.gz|' \
+              > "$cmp_cf"
+            grep -q '^COPY .download-cache/patch-2.8.1.tar.gz /tmp/patch.tar.gz$' "$cmp_cf"
+            echo "compare image: GNU patch tarball from the download cache"
+          fi
+          docker build -t compare-image -f "$cmp_cf" "$RUNNER_TEMP/patch-rs" 2>&1 | tail -n 20
+          mkdir -p "$RUNNER_TEMP/port"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+            -v "$RUNNER_TEMP/patch-rs:/src" -v "$RUNNER_TEMP/port:/port-out" -w /src \
+            compare-image sh -c 'cargo build --release --locked && cp target/release/patch /port-out/patch' 2>&1 | tail -n 5
+          test -x "$RUNNER_TEMP/port/patch"
+
+      - name: Pick this compare shard's inputs
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compare"
+          repo="$GITHUB_WORKSPACE/_corpus"
+          mkdir -p "$work/corpus" "$work/slice" "$work/divergences" "$work/ledger"
+          if [ -d "$repo/targets/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/targets/$FUZZ_TOOL/corpus/." "$work/corpus/"
+          fi
+          if [ -f "$repo/targets/$FUZZ_TOOL/compared-hashes" ]; then
+            cp "$repo/targets/$FUZZ_TOOL/compared-hashes" "$work/ledger/compared-hashes"
+          fi
+          python3 - "$work" "$SHARD" "$COMPARE_SHARDS" <<'PY'
+          import hashlib, shutil, sys
+          from pathlib import Path
+          work, shard, count = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          ledger = work / "ledger" / "compared-hashes"
+          seen = set()
+          if ledger.is_file():
+              seen = {line.strip() for line in ledger.read_text().splitlines() if line.strip()}
+          total = picked = 0
+          for path in sorted((work / "corpus").iterdir()):
+              if not path.is_file():
+                  continue
+              total += 1
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              if digest in seen or int(digest[:8], 16) % count != shard - 1:
+                  continue
+              shutil.copyfile(path, work / "slice" / path.name)
+              picked += 1
+          print(f"corpus files: {total}; already compared: {len(seen)}; this shard compares: {picked}")
+          PY
+
+      - name: Compare GNU and the port on this shard
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compare"
+          if [ -z "$(find "$work/slice" -type f -print -quit)" ]; then
+            echo "compare shard $SHARD: no new inputs"
+            exit 0
+          fi
+          # The ledger copy is updated with every hash this shard compared; the merge job unions the copies.
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e DARKCOMB_GNU_BINARY=/usr/local/bin/patch -e DARKCOMB_PORT_BINARY=/port/patch \
+            -v "$RUNNER_TEMP/port/patch:/port/patch:ro" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work:/work" -w /repo \
+            compare-image python3 -m darkcomb diff patch /work/slice --corpus --dry-run \
+            --ledger /work/ledger/compared-hashes --divergences /work/divergences --jobs 4 \
+            > "$work/report.json"
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("compare shard " + sys.argv[2] + ": compared " + str(r.get("compared")) + ", divergences " + str(r.get("divergences")))' "$work/report.json" "$SHARD"
+
+      - name: Save this compare shard to the private repo
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compare"
+          push="$work/push-repo"
+          url=$(git -C "$GITHUB_WORKSPACE/_corpus" remote get-url origin)
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          git init -q "$push"
+          mkdir -p "$push/divergences" "$push/ledger" "$push/slice"
+          if [ -d "$work/divergences" ]; then cp -a "$work/divergences/." "$push/divergences/"; fi
+          if [ -f "$work/ledger/compared-hashes" ]; then cp "$work/ledger/compared-hashes" "$push/ledger/"; fi
+          cp -a "$work/slice/." "$push/slice/"
+          git -C "$push" add -A
+          git -C "$push" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+            commit -q --allow-empty -m "run $GITHUB_RUN_ID compare $SHARD"
+          ok=0
+          for try in 1 2 3 4; do
+            if git -C "$push" push -q --force "$url" "HEAD:refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/compare-$SHARD"; then ok=1; break; fi
+            sleep $((try * 10))
+          done
+          [ "$ok" = 1 ] || { echo "compare shard $SHARD: could not save to the private repo" >&2; exit 1; }
+          echo "compare shard $SHARD: saved $(find "$push/divergences" -type f | wc -l) divergence files to the private repo"
+
+  rust:
+    needs: plan
+    if: ${{ needs.plan.outputs.night == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 320
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.rust) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      PIECES: ${{ needs.plan.outputs.pieces }}
+      MINUTES: ${{ needs.plan.outputs.minutes }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ github.repository }}-corpus
+      HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
+      # The patch-rs commit darkcomb's cargo-fuzz engine pins (darkcomb #121). GitHub's bee-hive-oss/patch-rs
+      # holds the same fuzz/ tree under other commit ids, so a missing pin falls back to GitHub main
+      # only when its fuzz/ tree is the pinned tree.
+      PATCH_RS_FUZZ_PIN: af23b4b2571d2fac2953dbdd999612ff3ec91b14
+      PATCH_RS_FUZZ_TREE: f38f266b5f7b426120ae6de7b5988381e33c7ae2
+      CARGO_FUZZ_VERSION: "0.13.2"
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
+
+      - name: Seed this Rust shard from the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rust"
+          repo="$GITHUB_WORKSPACE/_corpus"
+          mkdir -p "$work/corpus" "$work/crashes"
+          if [ -d "$repo/targets/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/targets/$FUZZ_TOOL/corpus/." "$work/corpus/"
+          fi
+          echo "corpus files from the private repo: $(find "$work/corpus" -type f | wc -l)"
+          # This shard's own cargo-fuzz corpus from last night, if it saved one.
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          if git -C "$repo" fetch -q --depth=1 origin "refs/fuzz/state/$FUZZ_TOOL/rust-$SHARD" 2>/dev/null; then
+            mkdir -p "$work/state-in"
+            git -C "$repo" show FETCH_HEAD:state.tar.gz | tar -xz -C "$work/state-in"
+            if [ -d "$work/state-in/corpus" ]; then
+              find "$work/state-in/corpus" -type f -exec cp -n -t "$work/corpus" {} +
+            fi
+            echo "saved state for rust shard $SHARD: restored"
+          else
+            echo "saved state for rust shard $SHARD: none"
+          fi
+          if [ -z "$(find "$work/corpus" -type f -print -quit)" ]; then
+            printf -- '--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y\n' > "$work/corpus/minimal-diff"
+          fi
+          echo "seed files for rust shard $SHARD: $(find "$work/corpus" -type f | wc -l)"
+
+      - name: Build the cargo-fuzz target
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/patch-rs"
+          git clone -q https://github.com/bee-hive-oss/patch-rs "$src"
+          if git -C "$src" cat-file -e "$PATCH_RS_FUZZ_PIN^{commit}" 2>/dev/null; then
+            commit=$PATCH_RS_FUZZ_PIN
+          else
+            commit=$(git -C "$src" rev-parse HEAD)
+            tree=$(git -C "$src" rev-parse "HEAD:fuzz" 2>/dev/null || true)
+            if [ "$tree" != "$PATCH_RS_FUZZ_TREE" ]; then
+              echo "patch-rs fuzz pin $PATCH_RS_FUZZ_PIN is not on GitHub and GitHub main's fuzz/ tree differs; not fuzzing" >&2
+              exit 1
+            fi
+            echo "patch-rs fuzz pin is not on GitHub; GitHub main has the same fuzz/ tree"
+          fi
+          git -C "$src" checkout -q --detach "$commit"
+          test -f "$src/fuzz/fuzz_targets/patch.rs"
+          echo "patch-rs commit: $commit"
+          # Nightly Rust plus cargo-fuzz; the stable patch-rs build is not used here.
+          cat > "$RUNNER_TEMP/Containerfile.rust-fuzz" <<'CF'
+          FROM docker.io/library/rust:nightly-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+              && rm -rf /var/lib/apt/lists/*
+          RUN cargo install cargo-fuzz --version $CARGO_FUZZ_VERSION --locked
+          CF
+          sed -i 's/^          //' "$RUNNER_TEMP/Containerfile.rust-fuzz"
+          sed -i "s/\$CARGO_FUZZ_VERSION/$CARGO_FUZZ_VERSION/" "$RUNNER_TEMP/Containerfile.rust-fuzz"
+          docker build -t rust-fuzz-image -f "$RUNNER_TEMP/Containerfile.rust-fuzz" "$RUNNER_TEMP" 2>&1 | tail -n 20
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+            -v "$src:/src" -w /src rust-fuzz-image cargo fuzz build patch 2>&1 | tail -n 5
+          test -x "$src/fuzz/target/x86_64-unknown-linux-gnu/release/patch"
+          # Per-input timeout from the tool's settings in the tested commit (targets/<tool>.toml).
+          timeout=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["timeout_seconds"])' "targets/$FUZZ_TOOL.toml")
+          echo "RUST_TIMEOUT=$timeout" >> "$GITHUB_ENV"
+
+      - name: Run cargo-fuzz pieces and save each to the private repo
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rust"
+          bin="$RUNNER_TEMP/patch-rs/fuzz/target/x86_64-unknown-linux-gnu/release/patch"
+          push="$work/push-repo"
+          url=$(git -C "$GITHUB_WORKSPACE/_corpus" remote get-url origin)
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          save() {
+            piece=$1
+            rm -rf "$push"
+            git init -q "$push"
+            mkdir -p "$push/corpus" "$push/crashes" "$push/state"
+            cp -a "$work/corpus/." "$push/corpus/"
+            cp -a "$work/crashes/." "$push/crashes/"
+            tar -czf "$push/state/state.tar.gz" -C "$work" corpus
+            git -C "$push" add -A
+            git -C "$push" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit -q --allow-empty -m "run $GITHUB_RUN_ID rust $SHARD piece $piece"
+            for try in 1 2 3 4; do
+              if git -C "$push" push -q --force "$url" "HEAD:refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/rust-$SHARD"; then
+                echo "rust shard $SHARD piece $piece: saved $(find "$push/corpus" -type f | wc -l) corpus files and $(find "$push/crashes" -type f | wc -l) crash files to the private repo"
+                return 0
+              fi
+              sleep $((try * 10))
+            done
+            echo "rust shard $SHARD piece $piece: could not save to the private repo" >&2
+            return 1
+          }
+          for piece in $(seq 1 "$PIECES"); do
+            # A Rust panic is a crash: libFuzzer writes it under the artifact prefix and stops, so the
+            # piece can end early; the next piece starts again from the grown corpus. The fuzzer log can
+            # hold input bytes, so it stays on the runner and only counts are printed.
+            code=0
+            docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$bin:/fuzz/patch:ro" -v "$work:/work" rust-fuzz-image \
+              /fuzz/patch "-max_total_time=$((MINUTES * 60))" "-timeout=$RUST_TIMEOUT" -rss_limit_mb=0 \
+              -artifact_prefix=/work/crashes/ /work/corpus > "$work/piece-$piece.log" 2>&1 || code=$?
+          if [ "$code" -ne 0 ] && ! grep -q '^INFO:' "$work/piece-$piece.log"; then
+            echo "rust shard $SHARD piece $piece: cargo-fuzz did not start (exit $code)" >&2
+            save "$piece" || true
+            exit 1
+          fi
+            runs=$(sed -n 's/^Done \([0-9]*\) runs.*/\1/p' "$work/piece-$piece.log" | tail -n 1)
+            found=$(grep -c 'ERROR: libFuzzer' "$work/piece-$piece.log" || true)
+            echo "rust shard $SHARD piece $piece: exit $code, ${runs:-0} runs, $found crashes or timeouts, corpus $(find "$work/corpus" -type f | wc -l), crash files $(find "$work/crashes" -type f | wc -l)"
+            {
+              echo "### Rust shard $SHARD piece $piece"
+              echo "- runs: ${runs:-0}"
+              echo "- corpus files: $(find "$work/corpus" -type f | wc -l)"
+              echo "- crash files: $(find "$work/crashes" -type f | wc -l)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            save "$piece"
+          done
+
+
   merge:
-    needs: [plan, fuzz]
+    needs: [plan, fuzz, compare, rust]
     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.mode == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -485,6 +1351,8 @@ jobs:
       actions: write
     env:
       PIECES: ${{ needs.plan.outputs.pieces }}
+      NIGHT: ${{ needs.plan.outputs.night }}
+      FUZZ_ROLE: ${{ needs.plan.outputs.role }}
       FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
       FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
@@ -513,20 +1381,32 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/fuzz"
           repo="$RUNNER_TEMP/corpus-repo"
-          mkdir -p "$work/prev" "$work/shards" "$work/shard-crashes" "$work/states"
+          mkdir -p "$work/prev" "$work/shards" "$work/shard-crashes" "$work/states" "$work/divergences" "$work/ledgers"
           mv "$GITHUB_WORKSPACE/_corpus" "$repo"
-          if [ -d "$repo/$FUZZ_TOOL/corpus" ]; then
-            cp -a "$repo/$FUZZ_TOOL/corpus/." "$work/prev/"
+          if [ -d "$repo/targets/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/targets/$FUZZ_TOOL/corpus/." "$work/prev/"
           fi
           b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          git -C "$repo" fetch -q origin "+refs/fuzz/$GITHUB_RUN_ID/*:refs/runs/*" || echo "no shard saves found"
+          git -C "$repo" fetch -q origin "+refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/*:refs/runs/*" || echo "no shard saves found"
           saves=0
+          compares=0
           for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/runs/); do
             name=${ref#refs/runs/}
-            case $name in shard-[0-9]*) ;; *) continue ;; esac
+            case $name in compare-[0-9]*)
+              mkdir -p "$work/divergences/$name"
+              if git -C "$repo" cat-file -e "$ref:divergences" 2>/dev/null; then
+                git -C "$repo" archive "$ref" divergences | tar -x -C "$work/divergences/$name" --strip-components=1
+              fi
+              if git -C "$repo" cat-file -e "$ref:ledger/compared-hashes" 2>/dev/null; then
+                git -C "$repo" show "$ref:ledger/compared-hashes" > "$work/ledgers/$name"
+              fi
+              compares=$((compares + 1))
+              continue ;;
+            esac
+            case $name in shard-[0-9]*|c-[0-9]*|rust-[0-9]*) ;; *) continue ;; esac
             mkdir -p "$work/shards/$name" "$work/shard-crashes/$name"
             if git -C "$repo" cat-file -e "$ref:corpus" 2>/dev/null; then
               git -C "$repo" archive "$ref" corpus | tar -x -C "$work/shards/$name" --strip-components=1
@@ -539,7 +1419,7 @@ jobs:
             fi
             saves=$((saves + 1))
           done
-          echo "shard saves: $saves; private corpus files before: $(find "$work/prev" -type f | wc -l)"
+          echo "shard saves: $saves (C and Rust); compare saves: $compares; private corpus files before: $(find "$work/prev" -type f | wc -l)"
 
       - name: Download the piece summaries
         continue-on-error: true
@@ -572,6 +1452,149 @@ jobs:
             fi
           done
           echo "merged corpus files: $total"
+
+      - name: Use cached outside downloads
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          # darkcomb #137: cached outside downloads for the image builds.
+          # Each tool's targets/<tool>/settings.toml in the private corpus lists its [[downloads]]
+          # (name, version, url, sha256, optional fallback_url). The saved copies are assets of the
+          # "download-cache" release on the private corpus repo. Release assets are not git objects,
+          # so the Forgejo pull mirror on Levo never copies them. Every copy is SHA256-checked here,
+          # and the image checks the same pin again. A saved copy that fails its check fails the job.
+          # Only a missing copy (first run or a version bump) is fetched from the outside site, then saved.
+          # Verified copies go to .download-cache/ in the build context. The token is never printed.
+          mkdir -p .download-cache
+          repo=""
+          for cand in "$RUNNER_TEMP/corpus-repo" "$GITHUB_WORKSPACE/_corpus"; do
+            if [ -d "$cand/targets" ]; then repo=$cand; break; fi
+          done
+          settings=""
+          if [ -n "$repo" ]; then settings="$repo/targets/${FUZZ_TOOL:-patch}/settings.toml"; fi
+          if [ -z "$settings" ] || [ ! -f "$settings" ]; then
+            echo "download cache: no settings for ${FUZZ_TOOL:-patch}; image builds fetch outside as before"
+            exit 0
+          fi
+          python3 - "$settings" "$GITHUB_WORKSPACE/.download-cache" <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys, tomllib, urllib.error, urllib.parse, urllib.request
+
+          settings, dest = sys.argv[1], sys.argv[2]
+          with open(settings, "rb") as f:
+              downloads = tomllib.load(f).get("downloads", [])
+          if not downloads:
+              print("download cache: no downloads listed in settings; image builds fetch outside as before")
+              sys.exit(0)
+
+          api = os.environ.get("DOWNLOAD_CACHE_API", "https://api.github.com").rstrip("/")
+          uploads = os.environ.get("DOWNLOAD_CACHE_UPLOADS", "https://uploads.github.com").rstrip("/")
+          corpus = os.environ["CORPUS_REPO"]
+          token = os.environ.get("CORPUS_TOKEN", "")
+          tag = "download-cache"
+
+          def request(url, method="GET", data=None, accept="application/vnd.github+json", ctype=None):
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Accept", accept)
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if token:
+                  req.add_header("Authorization", "Bearer " + token)
+              if ctype:
+                  req.add_header("Content-Type", ctype)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def fail(msg):
+              print("download cache: " + msg, file=sys.stderr)
+              sys.exit(1)
+
+          state = {"release": None}
+          status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+          if status == 200:
+              state["release"] = json.loads(body)
+          elif status != 404:
+              fail(f"cannot read the {tag} release (HTTP {status})")
+          assets = {a["name"]: a for a in (state["release"] or {}).get("assets", [])}
+
+          def save(name, path):
+              if state["release"] is None:
+                  payload = json.dumps({"tag_name": tag, "name": "Download cache (darkcomb #137)",
+                                        "body": "Saved copies of outside downloads for fuzz image builds. "
+                                                "Each file is SHA256-checked against targets/<tool>/settings.toml."}).encode()
+                  status, body = request(f"{api}/repos/{corpus}/releases", "POST", payload, ctype="application/json")
+                  if status == 201:
+                      state["release"] = json.loads(body)
+                  else:
+                      status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+                      if status != 200:
+                          print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+                          return
+                      state["release"] = json.loads(body)
+              with open(path, "rb") as f:
+                  data = f.read()
+              url = f"{uploads}/repos/{corpus}/releases/{state['release']['id']}/assets?name={urllib.parse.quote(name)}"
+              status, _ = request(url, "POST", data, ctype="application/octet-stream")
+              if status == 201:
+                  print(f"download cache: {name}: saved to the {tag} release")
+              elif status == 422:
+                  print(f"download cache: {name}: already saved by another job")
+              else:
+                  print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+
+          def fetch_outside(d, path):
+              urls = [d["url"]] + ([d["fallback_url"]] if d.get("fallback_url") else [])
+              for url in urls:
+                  for attempt in range(1, 5):
+                      r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", path, url])
+                      if r.returncode == 0:
+                          return url
+              return None
+
+          hits = fetched = 0
+          for d in downloads:
+              name, want = d["name"], d["sha256"].lower()
+              if "/" in name or name in (".", ".."):
+                  fail(f"bad download name {name!r}")
+              out = os.path.join(dest, name)
+              if name in assets:
+                  status, body = request(f"{api}/repos/{corpus}/releases/assets/{assets[name]['id']}",
+                                         accept="application/octet-stream")
+                  if status != 200:
+                      fail(f"{name}: cannot read the saved copy (HTTP {status})")
+                  with open(out, "wb") as f:
+                      f.write(body)
+                  got = sha256(out)
+                  if got != want:
+                      os.remove(out)
+                      fail(f"{name}: saved copy fails its SHA256 check (got {got}, settings say {want})")
+                  hits += 1
+                  print(f"download cache: {name} ({d.get('version', '?')}): saved copy, SHA256 ok, no outside download")
+                  continue
+              tmp = out + ".part"
+              url = fetch_outside(d, tmp)
+              if url is None:
+                  fail(f"{name}: no saved copy and every outside download failed")
+              got = sha256(tmp)
+              if got != want:
+                  os.remove(tmp)
+                  fail(f"{name}: outside download fails its SHA256 check (got {got}, settings say {want})")
+              shutil.move(tmp, out)
+              fetched += 1
+              print(f"download cache: {name} ({d.get('version', '?')}): no saved copy yet, fetched from {url}, SHA256 ok")
+              save(name, out)
+          print(f"download cache: {hits} from saved copies, {fetched} fetched from outside")
+          PY
 
       - name: Build the fuzz image
         if: env.HAS_CORPUS_TOKEN == 'true'
@@ -681,7 +1704,7 @@ jobs:
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          dest="$repo/$FUZZ_TOOL"
+          dest="$repo/targets/$FUZZ_TOOL"
           mkdir -p "$dest/corpus" "$dest/crashes" "$repo/shared"
           [ -e "$repo/shared/.gitkeep" ] || : > "$repo/shared/.gitkeep"
           # The cmin'd union replaces the corpus (the written exception). Crash files only grow.
@@ -705,9 +1728,102 @@ jobs:
               [ -e "$dest/coverage-findings/$h" ] || cp "$f" "$dest/coverage-findings/$h"
             done < <(find "$work/coverage-out/findings" -type f -print0)
           fi
+          if [ -d "$work/divergences" ]; then
+            # Compare divergences grow only; files keep their names so triage (#106) reads them as written.
+            mkdir -p "$dest/divergences"
+            while IFS= read -r -d '' f; do
+              [ -e "$dest/divergences/$(basename "$f")" ] || cp "$f" "$dest/divergences/"
+            done < <(find "$work/divergences" -type f -print0)
+          fi
+          if [ -n "$(find "$work/ledgers" -type f -print -quit 2>/dev/null)" ]; then
+            { cat "$work/ledgers"/*; if [ -f "$dest/compared-hashes" ]; then cat "$dest/compared-hashes"; fi; } | sed '/^$/d' | sort -u > "$dest/compared-hashes.new"
+            mv "$dest/compared-hashes.new" "$dest/compared-hashes"
+          fi
+          # Run log (darkcomb #125): one small record per run for this tool, appended to
+          # targets/<tool>/runs.jsonl in the private repo. Counts only.
+          log="$dest/runs.jsonl"
+          if ! { [ -f "$log" ] && grep -q "\"run_id\": \"$GITHUB_RUN_ID\"" "$log"; }; then
+            python3 - "$work" "$dest" "$GITHUB_RUN_ID" "$FUZZ_TOOL" "${NIGHT:-false}" "${GITHUB_EVENT_NAME:-}" > "$work/run-record.json" <<'RUNLOG'
+          import datetime, json, sys
+          from pathlib import Path
+
+          work, dest = Path(sys.argv[1]), Path(sys.argv[2])
+          run_id, tool, night, event = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+
+          def files(folder):
+              if not folder.is_dir():
+                  return set()
+              return {p.name for p in folder.rglob("*") if p.is_file() and p.name != ".gitkeep"}
+
+          def count(folder):
+              return len(files(folder))
+
+          execs = new_paths = afl_crashes = afl_hangs = 0
+          shards = set()
+          summaries = work / "summaries"
+          if summaries.is_dir():
+              for path in sorted(summaries.rglob("piece-*.json")):
+                  try:
+                      doc = json.loads(path.read_text())
+                  except (OSError, ValueError):
+                      continue
+                  totals = doc.get("totals") or {}
+                  execs += int(totals.get("execs_done") or 0)
+                  new_paths += int(doc.get("new_coverage_inputs") or 0)
+                  afl_crashes += int(totals.get("saved_crashes") or 0)
+                  afl_hangs += int(totals.get("saved_hangs") or 0)
+                  shards.add(doc.get("shard"))
+
+          before = {p.name for p in (work / "prev").iterdir() if p.is_file()} if (work / "prev").is_dir() else set()
+          after = files(dest / "corpus")
+          crash_files = {n for n in files(dest / "crashes") if n != "index.json"}
+          divergences = {n for n in files(dest / "divergences")}
+          index_entries = None
+          index = dest / "crashes" / "index.json"
+          if index.is_file():
+              try:
+                  index_entries = len(json.loads(index.read_text()).get("findings") or [])
+              except (OSError, ValueError, AttributeError):
+                  index_entries = None
+          coverage = {"files": count(dest / "coverage")}
+          for report in sorted((dest / "coverage").glob("*.json")) if (dest / "coverage").is_dir() else []:
+              try:
+                  doc = json.loads(report.read_text())
+              except (OSError, ValueError):
+                  continue
+              if isinstance(doc, dict):
+                  for key in ("lines_found", "branches_found"):
+                      if isinstance(doc.get(key), int):
+                          coverage[key] = doc[key]
+          record = {
+              "schema": "darkcomb.run.v1",
+              "run_id": run_id,
+              "tool": tool,
+              "night": night == "true",
+              "event": event,
+              "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "shards": len(shards),
+              "execs": execs,
+              "new_paths": new_paths,
+              "corpus_files": len(after),
+              "new_corpus_files": len(after - before),
+              "crashes": len(crash_files),
+              "afl_saved_crashes": afl_crashes,
+              "afl_saved_hangs": afl_hangs,
+              "crash_index_entries": index_entries,
+              "divergences": len(divergences),
+              "coverage": coverage,
+          }
+          print(json.dumps(record, sort_keys=True, separators=(", ", ": ")))
+          RUNLOG
+            cat "$work/run-record.json" >> "$log"
+            echo "run log: appended one record to targets/$FUZZ_TOOL/runs.jsonl"
+          else
+            echo "run log: run $GITHUB_RUN_ID already logged"
+          fi
           git -C "$repo" add -A
           corpus_n=$(find "$dest/corpus" -type f | wc -l)
-          crash_n=$(find "$dest/crashes" -type f | wc -l)
+          crash_n=$(find "$dest/crashes" -type f ! -name index.json | wc -l)
           if git -C "$repo" diff --cached --quiet; then
             echo "private main unchanged"
           else
@@ -717,25 +1833,33 @@ jobs:
             fi
             git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
               commit -q -m "$msg"
-            git -C "$repo" push -q origin HEAD:refs/heads/main
+            pushed=0
+            for try in 1 2 3 4 5; do
+              if git -C "$repo" push -q origin HEAD:refs/heads/main; then pushed=1; break; fi
+              echo "private main moved; retry $try"
+              sleep $((try * 5))
+              git -C "$repo" fetch -q origin main
+              git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com"                 rebase -q origin/main || { git -C "$repo" rebase --abort || true; }
+            done
+            [ "$pushed" = 1 ] || { echo "could not push private main" >&2; exit 1; }
             echo "private main: $corpus_n corpus files, $crash_n crash and hang files"
             if [ "$cov_n" -gt 0 ]; then
               echo "private main coverage files: $cov_n"
             fi
           fi
-          for tar in "$work/states"/shard-*.tar.gz; do
+          for tar in "$work/states"/shard-*.tar.gz "$work/states"/c-*.tar.gz "$work/states"/rust-*.tar.gz; do
             [ -f "$tar" ] || continue
             name=$(basename "$tar" .tar.gz)
             blob=$(git -C "$repo" hash-object -w "$tar")
             tree=$(printf '100644 blob %s\tstate.tar.gz\n' "$blob" | git -C "$repo" mktree)
             commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
               commit-tree "$tree" -m "state $name run $GITHUB_RUN_ID")
-            git -C "$repo" push -q --force origin "$commit:refs/fuzz/state/$name"
+            git -C "$repo" push -q --force origin "$commit:refs/fuzz/state/$FUZZ_TOOL/$name"
           done
           for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/runs/); do
-            git -C "$repo" push -q origin --delete "refs/fuzz/$GITHUB_RUN_ID/${ref#refs/runs/}" || true
+            git -C "$repo" push -q origin --delete "refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/${ref#refs/runs/}" || true
           done
-          echo "state refs: $(find "$work/states" -name 'shard-*.tar.gz' | wc -l)"
+          echo "state refs: $(find "$work/states" -name '*.tar.gz' | wc -l)"
 
       - name: Decide the next chunk
         id: next
@@ -757,7 +1881,7 @@ jobs:
           echo "last piece: $new_cov new coverage inputs across shards; next chunk: $keep_going"
 
       - name: Start the next chunk
-        if: success() && steps.next.outputs.keep_going == 'true'
+        if: success() && steps.next.outputs.keep_going == 'true' && env.NIGHT != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.repository.default_branch }}

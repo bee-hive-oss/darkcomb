@@ -73,13 +73,38 @@ if [ ! -x "$PATCH" ]; then
 	echo "missing coverage-instrumented patch: $PATCH" >&2
 	exit 2
 fi
-if [ ! -w "$TREE/src" ]; then
-	echo "coverage tree is not writable for .gcda: $TREE/src" >&2
+# gcc writes each .gcda next to its .gcno, at the absolute path recorded at
+# build time. The coverage image builds GNU patch as root, and the merge job
+# runs the replay as the runner user (docker run --user), so $TREE/src is not
+# writable there and the replay stopped with
+# "coverage tree is not writable for .gcda".
+# Point GCOV_PREFIX at a writable directory under OUT and strip the build
+# directory from the recorded path, so the counters land in
+# $OUT/gcov-tree/src instead. The matching .gcno files are copied next to
+# them, because gcov reads both from the same directory. This does not depend
+# on who owns $TREE/src, so it also works on a read-only container.
+#
+# The directory the counters are recorded under: read it from the
+# instrumented binary, and fall back to $TREE when it is not found.
+BUILT=$(grep -a -o '/[^[:cntrl:]]*/src/patch\.gcda' "$TREE/src/patch" 2>/dev/null | head -n 1 || true)
+if [ -n "$BUILT" ]; then
+	BUILT=${BUILT%/src/patch.gcda}
+else
+	BUILT=$(CDPATH= cd -- "$TREE" && pwd)
+fi
+GCOV_ROOT=$OUT/gcov-tree
+# Start empty so this replay is the only source of hits.
+rm -rf "$GCOV_ROOT"
+mkdir -p "$GCOV_ROOT/src"
+if ! cp -p "$TREE/src"/*.gcno "$GCOV_ROOT/src/"; then
+	echo "could not copy the .gcno files from $TREE/src to $GCOV_ROOT/src" >&2
 	exit 2
 fi
-
-# Drop leftover counters so this replay is the only source of hits.
-rm -f "$TREE/src"/*.gcda
+GCOV_PREFIX=$GCOV_ROOT
+GCOV_PREFIX_STRIP=$(printf '%s\n' "$BUILT" | awk -F/ '{ n = 0; for (i = 1; i <= NF; i++) if ($i != "") n++; print n }')
+export GCOV_PREFIX GCOV_PREFIX_STRIP
+# Where gcov reads the .gcno notes and the .gcda counters from.
+OBJDIR=$GCOV_ROOT/src
 
 WORK=$OUT/work
 fresh_work() {
@@ -130,7 +155,7 @@ rm -rf "$WORK"
 	cd "$OUT"
 	for src in "$TREE"/src/*.c; do
 		[ -f "$src" ] || continue
-		gcov --json-format --branch-probabilities -o "$TREE/src" "$src" >/dev/null || continue
+		gcov --json-format --branch-probabilities -o "$OBJDIR" "$src" >/dev/null || continue
 	done
 )
 
@@ -141,7 +166,7 @@ text=$(
 	cd "$OUT"
 	for src in "$TREE"/src/*.c; do
 		[ -f "$src" ] || continue
-		gcov --branch-probabilities -o "$TREE/src" "$src" || true
+		gcov --branch-probabilities -o "$OBJDIR" "$src" || true
 	done
 	for f in *.gcov; do
 		[ -f "$f" ] || continue

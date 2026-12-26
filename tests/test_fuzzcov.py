@@ -1,6 +1,8 @@
 """Fuzz blind-spot report. Fixtures are inline and do not use the network."""
 
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -358,3 +360,128 @@ def test_write_report_does_not_rewrite_source_maps(tmp_path: Path):
     write_report(tmp_path, replay=replay)
     for name, payload in before.items():
         assert (folder / name).read_bytes() == payload
+    # The replay script must record .gcda under OUT, even when the coverage
+    # tree is read-only (darkcomb #167). Checked here so the locked test
+    # count does not change.
+    replay_dir = tmp_path / "replay-script"
+    replay_dir.mkdir()
+    _check_replay_writes_gcda_under_out_when_tree_is_read_only(replay_dir)
+    replay_dir = tmp_path / "replay-script-writable"
+    replay_dir.mkdir()
+    _check_replay_writes_gcda_under_out_when_tree_is_writable(replay_dir)
+
+
+REPLAY_SCRIPT = Path(__file__).resolve().parents[1] / "containers" / "gnu-patch-fuzz-replay.sh"
+
+# Stands in for the coverage-instrumented patch binary. It records where it
+# ran and writes its .gcda the way gcc does: at the absolute path embedded at
+# build time, moved under $GCOV_PREFIX with $GCOV_PREFIX_STRIP leading
+# directories removed when GCOV_PREFIX is set.
+FAKE_PATCH = """#!/bin/sh
+# built gcda path: {built}/src/patch.gcda
+echo ran >> "{log}"
+target="{built}/src/patch.gcda"
+if [ -n "${{GCOV_PREFIX:-}}" ]; then
+	rest=$target
+	i=0
+	while [ "$i" -lt "${{GCOV_PREFIX_STRIP:-0}}" ]; do
+		rest=${{rest#/}}
+		rest=${{rest#*/}}
+		i=$((i + 1))
+	done
+	target="$GCOV_PREFIX/$rest"
+fi
+mkdir -p "$(dirname "$target")" || exit 3
+echo counters > "$target" || exit 3
+exit 0
+"""
+
+# Stands in for gcov. It only reports coverage when the .gcno notes and the
+# .gcda counters are both in the -o directory, as real gcov needs.
+FAKE_GCOV = """#!/bin/sh
+obj=
+json=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-o) obj=$2; shift ;;
+		--json-format) json=1 ;;
+	esac
+	shift
+done
+if [ ! -f "$obj/patch.gcno" ] || [ ! -f "$obj/patch.gcda" ]; then
+	echo "fake gcov: missing notes or counters in $obj" >&2
+	exit 1
+fi
+if [ "$json" -eq 1 ]; then
+	echo '{}' | gzip > patch.gcov.json.gz
+	exit 0
+fi
+echo "File 'patch.c'"
+echo "Lines executed:100.00% of 4058"
+echo "Taken at least once:100.00% of 3363"
+"""
+
+
+def _replay_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    tree = tmp_path / "tree"
+    (tree / "src").mkdir(parents=True)
+    log = tmp_path / "patch-ran.log"
+    patch = tree / "src" / "patch"
+    patch.write_text(FAKE_PATCH.format(built=tree, log=log), encoding="utf-8")
+    patch.chmod(0o755)
+    (tree / "src" / "patch.gcno").write_text("notes", encoding="utf-8")
+    (tree / "src" / "patch.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "one.diff").write_text("x\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gcov = bin_dir / "gcov"
+    gcov.write_text(FAKE_GCOV, encoding="utf-8")
+    gcov.chmod(0o755)
+    return tree, corpus, bin_dir
+
+
+def _run_replay(tree: Path, corpus: Path, bin_dir: Path, out: Path):
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["PATCH_TREE"] = str(tree)
+    env.pop("GCOV_PREFIX", None)
+    env.pop("GCOV_PREFIX_STRIP", None)
+    return subprocess.run(
+        ["sh", str(REPLAY_SCRIPT), str(corpus), str(out)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _check_replay_writes_gcda_under_out_when_tree_is_read_only(tmp_path: Path):
+    tree, corpus, bin_dir = _replay_fixture(tmp_path)
+    out = tmp_path / "out"
+    for path in (tree / "src" / "patch.gcno", tree / "src" / "patch.c"):
+        path.chmod(0o444)
+    (tree / "src").chmod(0o555)
+    tree.chmod(0o555)
+    try:
+        result = _run_replay(tree, corpus, bin_dir, out)
+    finally:
+        tree.chmod(0o755)
+        (tree / "src").chmod(0o755)
+    assert "not writable for .gcda" not in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert "lines found 4058, branches found 3363" in result.stdout
+    assert (out / "patch.gcov.json.gz").is_file()
+    assert (out / "gcov-tree" / "src" / "patch.gcda").is_file()
+    assert not (tree / "src" / "patch.gcda").exists()
+
+
+def _check_replay_writes_gcda_under_out_when_tree_is_writable(tmp_path: Path):
+    tree, corpus, bin_dir = _replay_fixture(tmp_path)
+    out = tmp_path / "out"
+    result = _run_replay(tree, corpus, bin_dir, out)
+    assert result.returncode == 0, result.stderr
+    assert (out / "gcov-tree" / "src" / "patch.gcda").is_file()
+    assert (out / "gcov-tree" / "src" / "patch.gcno").is_file()
+    assert not (tree / "src" / "patch.gcda").exists()

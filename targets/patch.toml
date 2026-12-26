@@ -64,9 +64,17 @@ seeds = "containers/gnu-patch-seeds"
 regressions = "tests/inputs/patch"
 locked = "results/patch/locked"
 
-# Fuzz baseline is dry-run. Compare uses the same argv, or a real apply.
+# Fuzz argv groups (#131). The shell splits each string on spaces.
+# The first group is the main instance and stays the dry-run baseline.
+# Later groups rotate across secondaries. {out} and {rej} are private
+# files for an instance that writes. Compare argv is unchanged.
 [modes]
-fuzz = ["--dry-run", "-p0"]
+fuzz = [
+    "--dry-run -p0",
+    "--dry-run -p0 -l -F3 -N",
+    "--dry-run -p0 -R",
+    "-p0 -o {out} -r {rej}",
+]
 compare_dry_run = ["--dry-run", "-p0"]
 compare_apply = ["-p0"]
 

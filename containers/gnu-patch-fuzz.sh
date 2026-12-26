@@ -17,14 +17,20 @@
 # fallback does not replace that corpus. Originals are staged in the work
 # directory so `patch -p0` can open them.
 #
-# Every exec runs `patch --dry-run -p0` (#103). A real apply edits the files
-# in the work directory, and all instances share that directory. The next
-# exec of the same input then sees a patched file ("Reversed (or previously
-# applied) patch detected", a .rej file) and takes another path, which AFL
-# reports as "instability detected during calibration". --dry-run leaves the
-# files alone, so one input gives one path. The trade-off: the code that
-# writes the patched file, backups and rejects is not fuzzed. The diff
-# harness replays crashes without --dry-run. See results/patch/afl-stability.md.
+# Argv groups come from modes.fuzz in targets/patch.toml (#131). The main
+# instance stays `patch --dry-run -p0` (#103) and shares $OUT/work with the
+# other dry-run instances. --dry-run leaves those files alone, so one input
+# gives one path. A group that writes, marked with {out} and {rej}, gets a
+# private copy of the originals. Its patched and reject files stay out of
+# the shared directory. A small helper removes those two files at the start
+# of every exec, so calibration does not see the previous output. It also
+# replaces getrandom with a fixed sequence that restarts in each child.
+# GNU patch names temp files from getrandom, and the retry loop's hit count
+# changes between execs of one input. A fixed sequence keeps that path stable.
+# OUT/afl-argv/<name> records the cwd and the patch command, and that
+# file is copied next to each crash and hang. The dictionary is
+# containers/gnu-patch.dict plus containers/gnu-patch-seeds/dict/names.dict.
+# See results/patch/afl-stability.md.
 #
 # After the chunk, the queue is unioned with the corpus the run started
 # from and written to OUT/corpus. A result that drops a starting file is
@@ -337,6 +343,190 @@ schedule_for() {
 	fi
 }
 
+
+# Print one modes.fuzz group per line. Each array string is one argv group.
+fuzz_groups() {
+	toml=$1
+	awk '
+		function emit(line,    rest, tok) {
+			rest = line
+			while (match(rest, /"[^"]*"/)) {
+				tok = substr(rest, RSTART + 1, RLENGTH - 2)
+				if (tok != "") print tok
+				rest = substr(rest, RSTART + RLENGTH)
+			}
+		}
+		/^\[/ {
+			if ($0 ~ /^\[modes\]/) inmodes = 1
+			else { inmodes = 0; infuzz = 0 }
+			next
+		}
+		inmodes && /^[[:space:]]*fuzz[[:space:]]*=/ { infuzz = 1 }
+		inmodes && infuzz {
+			emit($0)
+			if ($0 ~ /\]/) infuzz = 0
+		}
+	' "$toml"
+}
+
+# Build a helper that deletes the writer output files in each AFL child.
+# Constructors run once, before AFL's forkserver loop, so they cannot do
+# this. pthread_atfork runs in the child, before patch looks at the files.
+# getrandom is replaced for the same reason: temp-name retries must not
+# change the edge count of one input. The sequence restarts in each child.
+write_clean_preload() {
+	dest=$1
+	src=$OUT/clean-preload.c
+	cat > "$src" <<'EOF'
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static uint64_t seq;
+
+static void reset_seq(void) {
+	seq = 0x123456789abcdef0ULL;
+}
+
+/* Interpose libc getrandom. A fixed sequence keeps temp names and the
+   gnulib retry loop on one path for a given input. */
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
+	unsigned char *p = buf;
+	size_t i;
+	(void)flags;
+	for (i = 0; i < buflen; i++) {
+		seq = seq * 6364136223846793005ULL + 1ULL;
+		p[i] = (unsigned char)(seq >> 33);
+	}
+	return (ssize_t)buflen;
+}
+
+static void clean_child(void) {
+	const char *out = getenv("DARKCOMB_PATCH_OUT");
+	const char *rej = getenv("DARKCOMB_PATCH_REJ");
+	reset_seq();
+	if (out != NULL && out[0] != '\0')
+		unlink(out);
+	if (rej != NULL && rej[0] != '\0')
+		unlink(rej);
+}
+
+__attribute__((constructor)) static void install_clean(void) {
+	reset_seq();
+	pthread_atfork(NULL, NULL, clean_child);
+}
+EOF
+	gcc -shared -fPIC -o "$dest" "$src" -pthread
+}
+
+# Pick the argv group for this instance and prepare its directory.
+# Index 0 is main and always uses the first group. Later instances rotate
+# the rest. A group with {out} or {rej} gets a private copy of the originals.
+# Sets inst_work, inst_bin, and inst_args. Writes OUT/afl-argv/<name>.
+setup_instance() {
+	index=$1
+	name=$2
+	binary=$3
+	if [ "$index" -eq 0 ] || [ "$ngroups" -lt 2 ]; then
+		group=$(sed -n '1p' "$OUT/fuzz-groups")
+	else
+		span=$((ngroups - 1))
+		slot=$(( (index - 1) % span ))
+		line=$((slot + 2))
+		group=$(sed -n "${line}p" "$OUT/fuzz-groups")
+	fi
+	inst_work=$WORK
+	inst_bin=$binary
+	inst_preload=""
+	inst_out=""
+	inst_rej=""
+	case $group in
+		*'{out}'*|*' {rej}'*)
+			inst_work=$OUT/work-$name
+			rm -rf "$inst_work"
+			mkdir -p "$inst_work"
+			cp -a "$CORPUS/orig/." "$inst_work/"
+			out_file=$inst_work/patched
+			rej_file=$inst_work/rejects
+			group=$(printf '%s\n' "$group" | sed \
+				-e "s|{out}|$out_file|g" \
+				-e "s|{rej}|$rej_file|g")
+			inst_preload=$OUT/clean-preload.so
+			inst_out=$out_file
+			inst_rej=$rej_file
+			;;
+	esac
+	inst_args=$group
+	mkdir -p "$OUT/afl-argv"
+	{
+		printf 'cwd=%s\n' "$inst_work"
+		printf 'argv=%s %s\n' "$binary" "$group"
+	} > "$OUT/afl-argv/$name"
+	echo "argv $name: $binary $group"
+}
+
+# Copy crash and hang inputs into OUT/crashes. A sibling .argv file is the
+# cwd and the patch command (#131). The input bytes are unchanged.
+copy_crashes() {
+	out=$1
+	for dir in "$out/afl"/*/crashes "$out/afl"/*/hangs "$out/afl"/crashes "$out/afl"/hangs; do
+		[ -d "$dir" ] || continue
+		label=$(basename "$(dirname "$dir")")-$(basename "$dir")
+		instance=$(basename "$(dirname "$dir")")
+		argv_file=$out/afl-argv/$instance
+		for input in "$dir"/id:*; do
+			[ -f "$input" ] || continue
+			hash=$(sha256sum "$input" | cut -c1-64)
+			cp "$input" "$out/crashes/${label}-${hash}"
+			if [ -f "$argv_file" ]; then
+				cp "$argv_file" "$out/crashes/${label}-${hash}.argv"
+			fi
+		done
+	done
+}
+
+# Start one afl-fuzz. Background the call so the caller can reuse its
+# variables. kind is main or secondary. trim is 1 or 0. The remaining
+# arguments are the target binary and its argv.
+launch_afl() {
+	kind=$1
+	work=$2
+	name=$3
+	extra=$4
+	trim=$5
+	preload=$6
+	outpath=$7
+	rejpath=$8
+	shift 8
+	bin=$1
+	shift
+	cd "$work" || exit 2
+	if [ "$kind" = main ]; then
+		# shellcheck disable=SC2086
+		exec env AFL_DISABLE_TRIM=1 \
+			afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -S main \
+			$extra -x "$DICT" -V "$LIMIT" -m none \
+			-- "$bin" "$@"
+	fi
+	sec_env=""
+	if [ "$trim" = 1 ]; then
+		sec_env="AFL_DISABLE_TRIM=1"
+	fi
+	pre_env=""
+	if [ -n "$preload" ]; then
+		pre_env="AFL_PRELOAD=$preload DARKCOMB_PATCH_OUT=$outpath DARKCOMB_PATCH_REJ=$rejpath"
+	fi
+	# shellcheck disable=SC2086
+	exec env -u AFL_USE_ASAN -u AFL_USE_UBSAN $sec_env $pre_env \
+		afl-fuzz -i "$(afl_in "$OUT" "$name" "$INPUTS")" -o "$OUT/afl" \
+		-S "$name" $extra -x "$DICT" -V "$LIMIT" -m none \
+		-- "$bin" "$@"
+}
+
 # Tests source this file for the helpers above and stop here.
 if [ -n "${DARKCOMB_FUZZ_FUNCS_ONLY:-}" ]; then
 	return 0 2>/dev/null || exit 0
@@ -486,6 +676,9 @@ cp -a "$CORPUS/orig/." "$WORK/"
 found=0
 for input in "$CORPUS"/*; do
 	[ -f "$input" ] || continue
+	case $input in
+		*.dict) continue ;;
+	esac
 	cp -a "$input" "$INPUTS/"
 	found=$((found + 1))
 done
@@ -551,12 +744,48 @@ cd "$WORK"
 # the plain binary. nproc 1 starts only main. The first secondary is the
 # CmpLog instance (-c). A one-core job puts -c on main instead, so the job
 # count does not grow. Exactly one instance gets MOpt (-L 0). Even indexes
-# set AFL_DISABLE_TRIM=1. Every instance loads the patch dictionary (-x)
-# and still passes --dry-run, -p0 and -m none (#118, #129).
-DICT=$SCRIPT_DIR/gnu-patch.dict
-if [ ! -f "$DICT" ]; then
-	echo "missing AFL dictionary: $DICT" >&2
+# set AFL_DISABLE_TRIM=1. Every instance loads the syntax dictionary plus
+# the names dictionary (-x) and passes -m none (#118, #129). The main argv
+# stays --dry-run -p0. Other instances rotate the remaining modes.fuzz
+# groups (#131).
+SYNTAX_DICT=$SCRIPT_DIR/gnu-patch.dict
+NAMES_DICT=$CORPUS/dict/names.dict
+if [ ! -f "$SYNTAX_DICT" ]; then
+	echo "missing AFL dictionary: $SYNTAX_DICT" >&2
 	exit 2
+fi
+if [ ! -f "$NAMES_DICT" ]; then
+	echo "missing name dictionary: $NAMES_DICT" >&2
+	exit 2
+fi
+DICT=$OUT/afl.dict
+cp "$SYNTAX_DICT" "$DICT"
+printf '\n' >> "$DICT"
+cat "$NAMES_DICT" >> "$DICT"
+tokens=$(awk 'NF && $0 !~ /^#/ { n++ } END { print n + 0 }' "$DICT")
+echo "afl dictionary tokens: $tokens"
+SETTINGS=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)/targets/patch.toml
+if [ ! -f "$SETTINGS" ]; then
+	echo "missing fuzz argv settings: $SETTINGS" >&2
+	exit 2
+fi
+fuzz_groups "$SETTINGS" > "$OUT/fuzz-groups"
+ngroups=$(wc -l < "$OUT/fuzz-groups" | tr -d ' ')
+if [ "$ngroups" -lt 1 ]; then
+	echo "modes.fuzz is empty: $SETTINGS" >&2
+	exit 2
+fi
+baseline=$(sed -n '1p' "$OUT/fuzz-groups")
+case $baseline in
+	--dry-run\ -p0|--dry-run\ -p0\ *) ;;
+	*)
+		echo "modes.fuzz baseline must start with --dry-run -p0" >&2
+		exit 2
+		;;
+esac
+echo "fuzz argv groups: $ngroups"
+if grep -q '{out}' "$OUT/fuzz-groups" || grep -q '{rej}' "$OUT/fuzz-groups"; then
+	write_clean_preload "$OUT/clean-preload.so"
 fi
 if [ ! -x "$CMPLOG_BINARY" ]; then
 	echo "missing CmpLog binary: $CMPLOG_BINARY" >&2
@@ -584,10 +813,9 @@ if [ "$secondaries" -lt 1 ]; then
 	main_extra="$main_extra -c $CMPLOG_BINARY"
 fi
 # shellcheck disable=SC2086
-env AFL_DISABLE_TRIM=1 \
-	afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -S main \
-	$main_extra -x "$DICT" -V "$LIMIT" -m none \
-	-- "$BINARY" --dry-run -p0 >"$OUT/afl-fuzz.log" 2>&1 &
+setup_instance 0 main "$BINARY"
+launch_afl main "$inst_work" main "$main_extra" 1 "" "" "" "$inst_bin" $inst_args \
+	>"$OUT/afl-fuzz.log" 2>&1 &
 main_pid=$!
 # Give the main instance a moment to create the shared sync dir. A missing
 # directory does not abort the run; the secondaries still start.
@@ -607,15 +835,14 @@ while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
 	if [ "$i" -eq 1 ]; then
 		extra="$extra -c $CMPLOG_BINARY"
 	fi
-	sec_trim=""
+	trim=0
 	if [ $((i % 2)) -eq 0 ]; then
-		sec_trim="AFL_DISABLE_TRIM=1"
+		trim=1
 	fi
 	# shellcheck disable=SC2086
-	env -u AFL_USE_ASAN -u AFL_USE_UBSAN $sec_trim \
-		afl-fuzz -i "$(afl_in "$OUT" "secondary$i" "$INPUTS")" -o "$OUT/afl" \
-		-S "secondary$i" $extra -x "$DICT" -V "$LIMIT" -m none \
-		-- "$PLAIN_BINARY" --dry-run -p0 \
+	setup_instance "$i" "secondary$i" "$PLAIN_BINARY"
+	launch_afl secondary "$inst_work" "secondary$i" "$extra" "$trim" \
+		"$inst_preload" "$inst_out" "$inst_rej" "$inst_bin" $inst_args \
 		>"$OUT/afl-fuzz-secondary$i.log" 2>&1 &
 	sec_pids="$sec_pids $!"
 	i=$((i + 1))
@@ -645,15 +872,8 @@ echo "afl-fuzz exit $status"
 mkdir -p "$OUT/crashes"
 # Prefix with the instance and the kind so a hang and a crash that share
 # an AFL id both survive. The differential harness reads this flat folder.
-for dir in "$OUT/afl"/*/crashes "$OUT/afl"/*/hangs "$OUT/afl"/crashes "$OUT/afl"/hangs; do
-	[ -d "$dir" ] || continue
-	label=$(basename "$(dirname "$dir")")-$(basename "$dir")
-	for input in "$dir"/id:*; do
-		[ -f "$input" ] || continue
-		hash=$(sha256sum "$input" | cut -c1-64)
-		cp "$input" "$OUT/crashes/${label}-${hash}"
-	done
-done
+# The .argv sibling is the cwd and the patch command (#131).
+copy_crashes "$OUT"
 write_piece_summary "$OUT" "$PIECE" "$MINUTES" "$SHARD"
 echo "piece summary $OUT/piece-summary.json"
 cat "$OUT/piece-summary.json"

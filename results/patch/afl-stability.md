@@ -126,3 +126,63 @@ checked-in seeds crash the ASan binary, same as #118, so main has no
 `fuzzer_stats`. The plain secondaries each ran 60 seconds, wrote a queue,
 and stayed at about 99.8% stability or better. Logs showed `Loaded 28 extra
 tokens`, and only secondary1 said `CmpLog level: 2`.
+
+## Option sets and originals (#131)
+
+Bee picked option 4 on Dec 23 2026. One instance keeps `--dry-run -p0`.
+The others add `-l -F3 -N`, add `-R`, or write with `-o` and `-r` in a
+private directory. Staged originals grew, and a dictionary of those file
+names and lines was added. The #129 schedules stay.
+
+`targets/patch.toml` `[modes].fuzz` holds the four groups as strings. The
+shell splits each string on spaces. Main always uses the first group, and
+that group must start with `--dry-run -p0`. Secondaries rotate the other
+three. Compare argv is unchanged. A group with `{out}` and `{rej}` gets
+`$OUT/work-<name>`, a private copy of the originals, and does not share
+`$OUT/work`. `OUT/afl-argv/<name>` records the cwd and the command. Each
+crash and hang copy gets that file as a `.argv` sibling.
+
+New originals under `containers/gnu-patch-seeds/orig/`: `letter.txt`,
+`margin.txt`, `paragraph.txt`, `roster.txt`, and `schedule.txt`, beside
+`note.txt`, `tale.txt`, and `verse.txt`. `containers/gnu-patch-seeds/dict/names.dict`
+lists those names and lines. The script appends it to `containers/gnu-patch.dict`.
+A top-level `*.dict` is not taken as a seed. The count lock still sees the
+six top-level seed diffs, because files under `orig/` and `dict/` are not
+top-level files.
+
+The writer preload unlinks the `-o` and `-r` paths in each AFL child. It
+also replaces `getrandom` with a fixed sequence that restarts in that child.
+GNU patch names its temp files from `getrandom`, and the retry loop's hit
+count changed between execs of one input. A 120-second run on Dec 23, before
+that sequence, measured the writer at 96.51% (`var_byte_count` 64) while the
+two dry-run secondaries were 99.84% and 99.83%.
+
+## Measured stability after #131
+
+Local fuzz image `localhost/darkcomb-patch-fuzz:89`, `nproc` forced to 4,
+`FUZZ_SHARD=1`, one 120-second piece, fresh start. Dec 26 2026. No corpus
+bytes were written into the repo. `corpus_count` is the AFL stat, not a
+count of every file in the queue directory.
+
+| instance | argv | execs/s | corpus_count | stability |
+| --- | --- | --- | --- | --- |
+| main | `--dry-run -p0` | none | none | none |
+| secondary1 | `--dry-run -p0 -l -F3 -N` | 2979.39 | 1853 | 99.84% |
+| secondary2 | `--dry-run -p0 -R` | 2897.85 | 1682 | 99.83% |
+| secondary3 | `-p0 -o`/`-r` private dir | 2439.00 | 1827 | 100.00% |
+
+Main aborted with the same message as #118 and #129. The three checked-in
+seeds crash the ASan binary, so main has no `fuzzer_stats`. The script then
+exits 1. The plain secondaries each ran 120 seconds and wrote a queue.
+Dry-run stability stayed at 99.83% or better. The writer was 100.00%
+(`var_byte_count` 0).
+
+The script printed `afl dictionary tokens: 69`. Each log said `Loaded 69
+extra tokens` and then `Loaded a total of 68 extras`. `gamma` is listed
+twice, once from `margin.txt` and once from `note.txt`. Only secondary1
+said `CmpLog level: 2`. Schedules stayed explore, fast, coe, and rare, and
+main still had MOpt. The writer work directory held all eight originals.
+
+secondary3 saved one hang and no crashes. The copy under `OUT/crashes` has
+a `.argv` sibling. That sibling says `cwd=/out/work-secondary3` and the
+`-o`/`-r` command. No crash input was saved on this run.

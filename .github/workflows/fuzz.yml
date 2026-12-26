@@ -5,9 +5,12 @@ name: Fuzz
 #
 # Full mode: five shard jobs at once (one 4-core runner each; the script starts one AFL instance per core).
 # Each shard runs 4 pieces of PIECE_MINUTES (one value: the script's minutes argument, so AFL's -V limit),
-# each piece step has a 35 minute timeout, so there are 15 minutes of slack after AFL's limit.
-# A piece watchdog stops the piece's container with docker stop -t 20 once MINUTES + 10 minutes have
-# passed, so a resumed piece that overruns still ends inside its step and the 35 minute timeout stays
+# each piece step has a 50 minute timeout (darkcomb #166). With a 38K corpus a 20 minute piece took about
+# 34.5 minutes of wall time in run 51995434696: restoring state, staging foreign inputs and AFL's import
+# and calibration of the saved queues come before and around the 20 minutes of fuzzing, and publishing
+# the corpus after the summary takes more time. The old 35 minute timeout killed every piece.
+# A piece watchdog stops the piece's container with docker stop -t 20 once MINUTES + 25 minutes have
+# passed, so a resumed piece that overruns still ends inside its step and the 50 minute timeout stays
 # the outer guard only. A watchdog stop is logged as "piece N: stopped by the piece watchdog".
 #
 # Store (darkcomb #104): the private repo named by [github_fuzz] corpus_repo = "<org>/<name>" (same org
@@ -67,7 +70,7 @@ name: Fuzz
 # role c, compare or rust; push runs keep role shard, so the two never write the same state ref.
 # Night runs use the concurrency group fuzz-night and push runs fuzz-chain, so neither cancels or
 # replaces the other. The night window is NIGHT_PIECES (8) pieces of PIECE_MINUTES (20) = 160 minutes of
-# AFL, in a job capped at 320 minutes, inside GitHub's 6-hour (360 minute) per-job cap with room for
+# AFL, in a job capped at 359 minutes, inside GitHub's 6-hour (360 minute) per-job cap with room for
 # setup, image builds and saves. Night runs never chain a next chunk.
 # A C shard's save that fails is retried 3 times; if it still fails the shard fails, so a night never
 # merges without that shard's corpus.
@@ -274,7 +277,7 @@ jobs:
   fuzz:
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.plan.outputs.night == 'true' && 320 || 180 }}
+    timeout-minutes: ${{ needs.plan.outputs.night == 'true' && 359 || 280 }}
     permissions:
       contents: read
       actions: read
@@ -530,9 +533,9 @@ jobs:
           pid=$!
           code=0
           # Piece watchdog (#18): a resumed piece can run past AFL's limit, so stop the container
-          # MINUTES + 10 minutes after it starts, before the step's 35 minute timeout.
+          # MINUTES + 25 minutes after it starts, before the step's 50 minute timeout (darkcomb #166).
           rm -f "$work/piece-$piece.watchdog"
-          limit=$(( (${MINUTES:-20} + 10) * 60 ))
+          limit=$(( (${MINUTES:-20} + 25) * 60 ))
           (
             sleep "$limit"
             if kill -0 "$pid" 2>/dev/null; then
@@ -627,7 +630,7 @@ jobs:
 
       - name: Fuzz piece 1
         id: piece1
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 1
 
       - name: Pack piece 1
@@ -662,7 +665,7 @@ jobs:
       - name: Fuzz piece 2
         id: piece2
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 2 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 2
 
       - name: Pack piece 2
@@ -697,7 +700,7 @@ jobs:
       - name: Fuzz piece 3
         id: piece3
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 3 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 3
 
       - name: Pack piece 3
@@ -732,7 +735,7 @@ jobs:
       - name: Fuzz piece 4
         id: piece4
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 4 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 4
 
       - name: Pack piece 4
@@ -767,7 +770,7 @@ jobs:
       - name: Fuzz piece 5
         id: piece5
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 5 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 5
 
       - name: Pack piece 5
@@ -802,7 +805,7 @@ jobs:
       - name: Fuzz piece 6
         id: piece6
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 6 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 6
 
       - name: Pack piece 6
@@ -837,7 +840,7 @@ jobs:
       - name: Fuzz piece 7
         id: piece7
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 7 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 7
 
       - name: Pack piece 7
@@ -872,7 +875,7 @@ jobs:
       - name: Fuzz piece 8
         id: piece8
         if: ${{ !cancelled() && steps.prep.outcome == 'success' && fromJSON(env.PIECES) >= 8 }}
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: bash "$RUNNER_TEMP/fuzz-piece.sh" 8
 
       - name: Pack piece 8

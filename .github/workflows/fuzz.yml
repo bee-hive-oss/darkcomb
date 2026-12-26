@@ -891,7 +891,6 @@ jobs:
         shard: ${{ fromJSON(needs.plan.outputs.compare) }}
     env:
       SHARD: ${{ matrix.shard }}
-      COMPARE_SHARDS: ${{ env.NIGHT_COMPARE_SHARDS }}
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
       CORPUS_REPO: ${{ github.repository }}-corpus
       HAS_CORPUS_TOKEN: ${{ secrets.DARKCOMB_CORPUS_TOKEN != '' }}
@@ -1100,7 +1099,7 @@ jobs:
           if [ -f "$repo/targets/$FUZZ_TOOL/compared-hashes" ]; then
             cp "$repo/targets/$FUZZ_TOOL/compared-hashes" "$work/ledger/compared-hashes"
           fi
-          python3 - "$work" "$SHARD" "$COMPARE_SHARDS" <<'PY'
+          python3 - "$work" "$SHARD" "$NIGHT_COMPARE_SHARDS" <<'PY'
           import hashlib, shutil, sys
           from pathlib import Path
           work, shard, count = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])

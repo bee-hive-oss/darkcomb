@@ -247,6 +247,52 @@ stage_foreign() {
 	echo "foreign inputs added: $added"
 }
 
+# Record queue files that already carry +cov before this piece starts.
+# A resumed shard keeps those files, so counting them again would report
+# carried-over inputs as new coverage (#169).
+snapshot_cov() {
+	out=$1
+	find "$out/afl" -path '*/queue/*' -type f -name '*+cov*' -printf '%p\n' 2>/dev/null 		| sort > "$out/.cov-before" || : > "$out/.cov-before"
+}
+
+# Count +cov queue files that were not present at the start of this piece.
+count_new_cov() {
+	out=$1
+	now=$(mktemp)
+	find "$out/afl" -path '*/queue/*' -type f -name '*+cov*' -printf '%p\n' 2>/dev/null 		| sort > "$now" || : > "$now"
+	if [ -f "$out/.cov-before" ]; then
+		comm -13 "$out/.cov-before" "$now" | wc -l | tr -d ' '
+	else
+		wc -l < "$now" | tr -d ' '
+	fi
+	rm -f "$now"
+}
+
+# Drop a resumed AFL state whose queues grew far past the cmin'd seeds.
+# Calibration of an un-minimized queue burns most of a piece (#169).
+# The published corpus is unchanged: the next start reads the caller seeds.
+reset_bloated_state() {
+	out=$1
+	seeds=$2
+	has_queue "$out" main || return 0
+	queues=$(find "$out/afl" -path '*/queue/id:*' -type f 2>/dev/null | wc -l | tr -d ' ')
+	seed_n=0
+	if [ -d "$seeds" ]; then
+		seed_n=$(find "$seeds" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+	fi
+	limit=8000
+	if [ "$seed_n" -gt 0 ]; then
+		by_seeds=$((seed_n * 4))
+		if [ "$by_seeds" -gt "$limit" ]; then
+			limit=$by_seeds
+		fi
+	fi
+	if [ "$queues" -gt "$limit" ]; then
+		rm -rf "$out/afl"
+		echo "resume: saved queues $queues exceed $limit, re-seeding from the corpus"
+	fi
+}
+
 # Write OUT/piece-summary.json from every instance's fuzzer_stats.
 write_piece_summary() {
 	out=$1
@@ -261,7 +307,7 @@ write_piece_summary() {
 				;;
 		esac
 	done
-	new_cov=$(find "$out/afl" -path '*/queue/*' -type f -name '*+cov*' 2>/dev/null | wc -l | tr -d ' ')
+	new_cov=$(count_new_cov "$out")
 	dirs=""
 	for dir in "$out/afl"/*; do
 		[ -d "$dir" ] || continue
@@ -487,6 +533,36 @@ copy_crashes() {
 			fi
 		done
 	done
+}
+
+# Keep one copy of each hang's bytes, and at most HANG_CAP distinct hangs.
+# The workflow saves whatever is left under afl/*/hangs, so duplicates and
+# unbounded hangs would grow the private corpus (#170). Crashes stay.
+HANG_CAP=16
+cap_hangs() {
+	out=$1
+	seen=$(mktemp)
+	kept=0
+	: > "$seen"
+	for dir in "$out/afl"/*/hangs "$out/afl"/hangs; do
+		[ -d "$dir" ] || continue
+		for input in "$dir"/id:*; do
+			[ -f "$input" ] || continue
+			hash=$(sha256sum "$input" | cut -c1-64)
+			if grep -qx "$hash" "$seen"; then
+				rm -f "$input"
+				continue
+			fi
+			if [ "$kept" -ge "$HANG_CAP" ]; then
+				rm -f "$input"
+				continue
+			fi
+			printf '%s\n' "$hash" >> "$seen"
+			kept=$((kept + 1))
+		done
+	done
+	rm -f "$seen"
+	echo "hangs kept: $kept (cap $HANG_CAP)"
 }
 
 # Start one afl-fuzz. Background the call so the caller can reuse its
@@ -725,6 +801,8 @@ if [ "$cores" -lt 1 ]; then
 fi
 secondaries=$((cores - 1))
 # Resume from a saved main queue. Without one, start clean from the seeds.
+# A bloated saved queue is dropped first so this piece starts from the seeds.
+reset_bloated_state "$OUT" "$INPUTS"
 if has_queue "$OUT" main; then
 	export AFL_AUTORESUME=1
 	export AFL_FAST_CAL=1
@@ -737,6 +815,7 @@ else
 	rm -rf "$OUT/afl"
 	echo "resume: no saved AFL state, starting from seeds"
 fi
+snapshot_cov "$OUT"
 cd "$WORK"
 # Every instance is -S, including the one named main, so resume still finds
 # OUT/afl/main. Do not use -M: it forces the old seed walk and rejects every
@@ -873,6 +952,7 @@ mkdir -p "$OUT/crashes"
 # Prefix with the instance and the kind so a hang and a crash that share
 # an AFL id both survive. The differential harness reads this flat folder.
 # The .argv sibling is the cwd and the patch command (#131).
+cap_hangs "$OUT"
 copy_crashes "$OUT"
 write_piece_summary "$OUT" "$PIECE" "$MINUTES" "$SHARD"
 echo "piece summary $OUT/piece-summary.json"

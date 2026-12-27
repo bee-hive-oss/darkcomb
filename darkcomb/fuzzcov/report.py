@@ -8,10 +8,11 @@ text is returned to the caller. Nothing is filed or opened.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from darkcomb import repo_root
+from darkcomb import private_corpus, repo_root
 from darkcomb.coverage.c_side import _program_c, _with_src_prefix, read_gcov_dir
 
 DRAFTS = 3
@@ -218,8 +219,12 @@ def build_report(
         raise TypeError("root must be a Path")
     if replay is not None and fuzz_hits is not None:
         raise TypeError("pass replay or fuzz_hits, not both")
-    dark = _load_spots(root / "results" / "patch" / "c-dark-spots.json")
-    ranked = _load_spots(root / "results" / "patch" / "ranked.json")
+    dark_path = _spot_path(root, "c-dark-spots.json")
+    ranked_path = _spot_path(root, "ranked.json")
+    # Absence is not a failed report: the lists live in the private corpus,
+    # and a merge without that checkout still publishes gcov (#170).
+    dark = _load_spots(dark_path) if dark_path is not None else []
+    ranked = _load_spots(ranked_path) if ranked_path is not None else []
     summary = _load_summary(root)
     if replay is not None:
         replay_dark, _counts = load_replay(replay, summary)
@@ -488,6 +493,23 @@ def _spot_sort(spot: dict[str, Any]) -> tuple:
         spot.get("kind") if isinstance(spot.get("kind"), str) else "",
         branch if type(branch) is int else -1,
     )
+
+
+def _spot_path(root: Path, name: str) -> Path | None:
+    """Public results file, else the private corpus copy (darkcomb #123, #170)."""
+    public = root / "results" / "patch" / name
+    if public.is_file():
+        return public
+    found = private_corpus.find("targets", "patch", "results", name)
+    if found is not None:
+        return found
+    # The merge job moves the private checkout to $RUNNER_TEMP/corpus-repo.
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp:
+        moved = Path(runner_temp) / "corpus-repo" / "targets" / "patch" / "results" / name
+        if moved.is_file():
+            return moved
+    return None
 
 
 def _load_spots(path: Path) -> list[dict[str, Any]]:

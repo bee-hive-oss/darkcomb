@@ -44,6 +44,30 @@ def register(subparsers) -> None:
     triage.add_argument("--max-calls", type=int, default=2000, help="replays per shrink")
     triage.set_defaults(func=_triage)
 
+    sanitize = nested.add_parser(
+        "sanitize",
+        help="incremental ASan/UBSan crash triage into private unique buckets (#172)",
+    )
+    sanitize.add_argument("corpus", help="checkout of the private corpus repo")
+    sanitize.add_argument("--tool", default="patch", help="tool folder under targets/ in the corpus")
+    sanitize.add_argument(
+        "--binary",
+        default="/opt/gnu/patch-2.8.1/bin/patch",
+        help="stock upstream tool built with ASan + UBSan",
+    )
+    sanitize.add_argument("--shard", default="1/1", help="this shard as N/M (1 <= N <= M)")
+    sanitize.add_argument(
+        "--timeout", type=float, default=5.0, help="seconds per replay before it counts as a hang"
+    )
+    sanitize.add_argument("--max-calls", type=int, default=300, help="replays per minimization")
+    sanitize.add_argument("--no-minimize", action="store_true", help="keep the smallest raw input")
+    sanitize.add_argument(
+        "--merge-shards",
+        action="store_true",
+        help="fold triage/shards/* into triaged.jsonl and the per-signature buckets",
+    )
+    sanitize.set_defaults(func=_sanitize)
+
     filer = nested.add_parser("file", help="show, or with --file open, ticket drafts")
     filer.add_argument("--drafts", default=str(STATE / "crash-drafts"))
     filer.add_argument("corpus", nargs="?", help="checkout of the private corpus repo")
@@ -88,3 +112,9 @@ def _sync(args) -> int:
     from darkcomb.crashes.file_tickets import run_sync
 
     return run_sync(args)
+
+
+def _sanitize(args) -> int:
+    from darkcomb.crashes.sanitize import run_sanitize
+
+    return run_sanitize(args)

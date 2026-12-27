@@ -107,6 +107,10 @@ on:
         description: "chain position of this chunk, starting at 1 (the merge job passes chunk + 1)"
         type: string
         default: "1"
+      triage_backfill:
+        description: "crash triage backfill: no fuzzing, 6 triage shards replay the stored crash and hang files, then triage-merge folds them into the private corpus"
+        type: boolean
+        default: false
   schedule:
     # 07:17 UTC = 1:17 AM CST (2:17 AM CDT): off the top of the hour, where GitHub delays scheduled runs (fj-gh-sync #42).
     - cron: "17 7 * * *"
@@ -148,6 +152,7 @@ jobs:
       targeted: ${{ steps.index.outputs.targeted }}
       night: ${{ steps.pick.outputs.night }}
       role: ${{ steps.pick.outputs.role }}
+      backfill: ${{ steps.pick.outputs.backfill }}
       compare: ${{ steps.pick.outputs.compare }}
       rust: ${{ steps.pick.outputs.rust }}
       corpus_repo: ${{ steps.index.outputs.corpus_repo }}
@@ -212,6 +217,7 @@ jobs:
           FULL_PATHS: ${{ steps.index.outputs.full_paths }}
           TARGETED: ${{ steps.index.outputs.targeted }}
           INPUT_NIGHT: ${{ inputs.night }}
+          INPUT_BACKFILL: ${{ inputs.triage_backfill }}
           NIGHT_PIECES: ${{ env.NIGHT_PIECES }}
           NIGHT_C_SHARDS: ${{ env.NIGHT_C_SHARDS }}
           NIGHT_COMPARE_SHARDS: ${{ env.NIGHT_COMPARE_SHARDS }}
@@ -243,6 +249,9 @@ jobs:
                   mode = "targeted"
           if mode not in ("full", "targeted"):
               sys.exit(f"unknown mode {mode!r}")
+          backfill = (os.environ["EVENT"] == "workflow_dispatch"
+                      and os.environ.get("INPUT_BACKFILL") == "true")
+          print(f"backfill={'true' if backfill else 'false'}")
           night = os.environ["EVENT"] == "schedule" or (
               os.environ["EVENT"] == "workflow_dispatch" and os.environ.get("INPUT_NIGHT") == "true")
           if night:
@@ -277,6 +286,7 @@ jobs:
 
   fuzz:
     needs: plan
+    if: ${{ needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ needs.plan.outputs.night == 'true' && 359 || 280 }}
     permissions:
@@ -910,7 +920,7 @@ jobs:
 
   compare:
     needs: plan
-    if: ${{ needs.plan.outputs.night == 'true' }}
+    if: ${{ needs.plan.outputs.night == 'true' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 320
     permissions:
@@ -1201,7 +1211,7 @@ jobs:
 
   rust:
     needs: plan
-    if: ${{ needs.plan.outputs.night == 'true' }}
+    if: ${{ needs.plan.outputs.night == 'true' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 320
     permissions:
@@ -1373,7 +1383,7 @@ jobs:
 
   merge:
     needs: [plan, fuzz, compare, rust]
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.mode == 'full' }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.mode == 'full' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -2016,3 +2026,246 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "starting the next chunk failed (exit $code)" >&2
           exit "$code"
+
+  # Crash triage (fj-gh-sync #46, darkcomb #172). Nightly only, right after merge: one job replays the
+  # crash and hang files in targets/<tool>/crashes/ that are not yet in targets/<tool>/triage/triaged.jsonl
+  # against the ASan + UBSan GNU build in the fuzz image, then folds shard 1/1 into the private triage
+  # folder. Daytime chunks never run it. A manual backfill (workflow_dispatch with triage_backfill = true)
+  # runs no fuzzing: 6 triage shards each take a fixed slice of the input hashes and save only their own
+  # files to refs/fuzz/triage/<run>/<tool>/shard-<N> in the private repo, and triage-merge folds them in.
+  # Shard results travel only through the private corpus repo, never through public artifacts.
+  # Public logs and summaries print aggregate counts only.
+  triage:
+    needs: [plan, merge]
+    if: ${{ !cancelled() && needs.plan.outputs.night == 'true' && needs.plan.outputs.backfill != 'true' && needs.merge.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
+      TRIAGE_SHARDS: "6"
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
+
+      - name: Build the fuzz image
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
+
+      - name: Replay new crash and hang files
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE/_corpus"
+          if ! PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null 2>&1; then
+            echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
+            exit 0
+          fi
+          bin="$RUNNER_TEMP/triage-patch"
+          cat > "$bin" <<'WRAP'
+          #!/bin/sh
+          # The sanitizer build of GNU patch lives in the fuzz image. No network, no token.
+          exec docker run --rm -i --network=none -e ASAN_OPTIONS -e UBSAN_OPTIONS fuzz-image /opt/gnu/patch-2.8.1/bin/patch "$@"
+          WRAP
+          chmod +x "$bin"
+          export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0:symbolize=1"
+          export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:symbolize=1"
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard 1/1 --timeout 5
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --merge-shards
+
+      - name: Publish triage to the private repo
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE/_corpus"
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          git -C "$repo" add -A -- "targets/$FUZZ_TOOL/triage"
+          if git -C "$repo" diff --cached --quiet; then
+            echo "triage: private main unchanged"
+          else
+            git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit -q -m "crash triage $GITHUB_RUN_ID ($FUZZ_TOOL)"
+            pushed=0
+            for try in 1 2 3 4 5; do
+              if git -C "$repo" push -q origin HEAD:refs/heads/main; then pushed=1; break; fi
+              echo "private main moved; retry $try"
+              sleep $((try * 5))
+              git -C "$repo" fetch -q origin main
+              git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" rebase -q origin/main || { git -C "$repo" rebase --abort || true; }
+            done
+            [ "$pushed" = 1 ] || { echo "could not push private main" >&2; exit 1; }
+          fi
+          n=$( (find "$repo/targets/$FUZZ_TOOL/triage" -mindepth 1 -maxdepth 1 -type d ! -name shards || true) | wc -l)
+          t=0
+          [ -f "$repo/targets/$FUZZ_TOOL/triage/triaged.jsonl" ] && t=$(wc -l < "$repo/targets/$FUZZ_TOOL/triage/triaged.jsonl")
+          echo "triage: $t inputs triaged, $n unique crash buckets"
+          echo "- triage: $t inputs triaged, $n unique crash buckets" >> "$GITHUB_STEP_SUMMARY"
+
+  triage-backfill:
+    needs: plan
+    if: ${{ needs.plan.outputs.backfill == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    env:
+      FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
+      SHARD: ${{ matrix.shard }}
+      TRIAGE_SHARDS: "6"
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
+
+      - name: Build the fuzz image
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
+
+      - name: Replay this shard of the crash and hang files
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE/_corpus"
+          if ! PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null 2>&1; then
+            echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
+            exit 0
+          fi
+          bin="$RUNNER_TEMP/triage-patch"
+          cat > "$bin" <<'WRAP'
+          #!/bin/sh
+          exec docker run --rm -i --network=none -e ASAN_OPTIONS -e UBSAN_OPTIONS fuzz-image /opt/gnu/patch-2.8.1/bin/patch "$@"
+          WRAP
+          chmod +x "$bin"
+          export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0:symbolize=1"
+          export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:symbolize=1"
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard "$SHARD/$TRIAGE_SHARDS" --timeout 5
+          out="$repo/targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
+          [ -d "$out" ] || { echo "triage shard $SHARD: nothing written"; exit 0; }
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          git -C "$repo" add -f -- "targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
+          tree=$(git -C "$repo" write-tree)
+          git -C "$repo" reset -q
+          commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+            commit-tree "$tree" -m "triage shard $SHARD run $GITHUB_RUN_ID")
+          git -C "$repo" push -q --force origin "$commit:refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/shard-$SHARD"
+          echo "triage shard $SHARD/$TRIAGE_SHARDS saved to the private repo"
+
+  triage-merge:
+    needs: [plan, triage-backfill]
+    if: ${{ !cancelled() && needs.plan.outputs.backfill == 'true' && needs.triage-backfill.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CORPUS_REPO }}
+          token: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+          path: _corpus
+          persist-credentials: false
+
+      - name: Merge the backfill shards into the private repo
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE/_corpus"
+          if ! PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null 2>&1; then
+            echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
+            exit 0
+          fi
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+          git -C "$repo" fetch -q origin "+refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/*:refs/triage/*" || echo "no triage shard saves found"
+          shards=0
+          for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/triage/); do
+            git -C "$repo" checkout -q "$ref" -- "targets/$FUZZ_TOOL/triage/shards" || true
+            shards=$((shards + 1))
+          done
+          echo "triage shard saves: $shards"
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --merge-shards
+          git -C "$repo" add -A -- "targets/$FUZZ_TOOL/triage"
+          if git -C "$repo" diff --cached --quiet; then
+            echo "triage: private main unchanged"
+          else
+            git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit -q -m "crash triage backfill $GITHUB_RUN_ID ($FUZZ_TOOL)"
+            pushed=0
+            for try in 1 2 3 4 5; do
+              if git -C "$repo" push -q origin HEAD:refs/heads/main; then pushed=1; break; fi
+              echo "private main moved; retry $try"
+              sleep $((try * 5))
+              git -C "$repo" fetch -q origin main
+              git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" rebase -q origin/main || { git -C "$repo" rebase --abort || true; }
+            done
+            [ "$pushed" = 1 ] || { echo "could not push private main" >&2; exit 1; }
+          fi
+          for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/triage/); do
+            git -C "$repo" push -q origin --delete "refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/${ref#refs/triage/}" || true
+          done
+          n=$( (find "$repo/targets/$FUZZ_TOOL/triage" -mindepth 1 -maxdepth 1 -type d ! -name shards || true) | wc -l)
+          t=0
+          [ -f "$repo/targets/$FUZZ_TOOL/triage/triaged.jsonl" ] && t=$(wc -l < "$repo/targets/$FUZZ_TOOL/triage/triaged.jsonl")
+          echo "triage backfill: $t inputs triaged, $n unique crash buckets"
+          echo "- triage backfill: $t inputs triaged, $n unique crash buckets" >> "$GITHUB_STEP_SUMMARY"

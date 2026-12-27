@@ -62,8 +62,8 @@ name: Fuzz
 # outside URL once, checked, and saved as a release asset. A copy that fails its SHA256 check fails the job.
 #
 # Night schedule (darkcomb #120): once a night (schedule, or workflow_dispatch with night = true) the run
-# uses 18 of the 20 free concurrent jobs and leaves 2 free for push runs and other repos:
-# 8 C AFL jobs on GNU patch, 6 compare jobs (GNU patch against patch-rs on the shared corpus, #119), and
+# uses 14 of the 20 free concurrent jobs and leaves 6 free for push runs and other repos:
+# 8 C AFL jobs on GNU patch, 2 compare jobs (GNU patch against patch-rs on the shared corpus, #119), and
 # 4 Rust cargo-fuzz jobs for patch-rs (#121, fj-gh-sync #31), rust-1 to rust-4. Every job starts from the
 # same targets/<tool>/corpus on
 # private main. Night refs are refs/fuzz/<run>/<tool>/<role>-N and refs/fuzz/state/<tool>/<role>-N with
@@ -100,7 +100,7 @@ on:
         type: string
         default: ""
       night:
-        description: "night setup: 18 jobs (8 C AFL shards, 6 compare, 4 Rust cargo-fuzz), same as the schedule"
+        description: "night setup: 14 jobs (8 C AFL shards, 2 compare, 4 Rust cargo-fuzz), same as the schedule"
         type: boolean
         default: false
       chunk:
@@ -108,7 +108,8 @@ on:
         type: string
         default: "1"
   schedule:
-    - cron: "0 7 * * *"
+    # 07:17 UTC = 1:17 AM CST (2:17 AM CDT): off the top of the hour, where GitHub delays scheduled runs (fj-gh-sync #42).
+    - cron: "17 7 * * *"
 
 permissions:
   contents: read
@@ -124,7 +125,7 @@ env:
   NIGHT_PIECES: "8"
   NIGHT_C_SHARDS: "8"
   NIGHT_RUST_SHARDS: "4"
-  NIGHT_COMPARE_SHARDS: "6"
+  NIGHT_COMPARE_SHARDS: "2"
   MAX_CHUNKS: "4"
   MIN_NEW_COV: "5"
 
@@ -1220,8 +1221,8 @@ jobs:
       # The patch-rs commit darkcomb's cargo-fuzz engine pins (darkcomb #121). GitHub's bee-hive-oss/patch-rs
       # holds the same fuzz/ tree under other commit ids, so a missing pin falls back to GitHub main
       # only when its fuzz/ tree is the pinned tree.
-      PATCH_RS_FUZZ_PIN: af23b4b2571d2fac2953dbdd999612ff3ec91b14
-      PATCH_RS_FUZZ_TREE: f38f266b5f7b426120ae6de7b5988381e33c7ae2
+      PATCH_RS_FUZZ_PIN: 13fcdb16c70f1047900a26d989a42b32ba2680bd
+      PATCH_RS_FUZZ_TREE: ebcc3798dd1e2fc28959c79167a5c44c7d719491
       CARGO_FUZZ_VERSION: "0.13.2"
     steps:
       - name: Check out the tested commit

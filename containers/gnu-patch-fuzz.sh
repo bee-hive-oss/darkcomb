@@ -835,6 +835,30 @@ finish_ramdisk() {
 	fi
 }
 
+# Optional live custom mutator (#179). Unset, empty, or 0 leaves AFL++ alone.
+# 1 exports AFL_CUSTOM_MUTATOR_LIBRARY when the library is installed.
+enable_custom_mutator() {
+	lib=${1:-/opt/darkcomb/patch-mutator.so}
+	case ${FUZZ_CUSTOM_MUTATOR:-} in
+		''|0)
+			echo "custom mutator: off"
+			;;
+		1)
+			if [ ! -f "$lib" ]; then
+				echo "FUZZ_CUSTOM_MUTATOR=1 but /opt/darkcomb/patch-mutator.so is missing" >&2
+				return 2
+			fi
+			unset AFL_CUSTOM_MUTATOR_ONLY
+			export AFL_CUSTOM_MUTATOR_LIBRARY="$lib"
+			echo "custom mutator: on"
+			;;
+		*)
+			echo "FUZZ_CUSTOM_MUTATOR must be 0, 1, or unset" >&2
+			return 2
+			;;
+	esac
+}
+
 # Tests source this file for the helpers above and stop here.
 if [ -n "${DARKCOMB_FUZZ_FUNCS_ONLY:-}" ]; then
 	return 0 2>/dev/null || exit 0
@@ -1079,6 +1103,7 @@ if [ ! -x "$CMPLOG_BINARY" ]; then
 	exit 2
 fi
 echo "afl main plus $secondaries secondaries"
+enable_custom_mutator || exit 2
 main_pid=""
 sec_pids=""
 stopping=0

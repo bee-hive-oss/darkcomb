@@ -76,7 +76,7 @@ name: Fuzz
 # merges without that shard's corpus.
 #
 # Rust shards (fj-gh-sync #31): each nightly Rust shard builds patch-rs's cargo-fuzz target `patch` with
-# nightly Rust and cargo-fuzz in a rust:nightly-slim image, seeds it from targets/<tool>/corpus/ plus its
+# nightly Rust and cargo-fuzz in a rust:slim image with rustup nightly, seeds it from targets/<tool>/corpus/ plus its
 # own saved corpus at refs/fuzz/state/<tool>/rust-N, and runs NIGHT_PIECES pieces of PIECE_MINUTES. After
 # each piece it force-updates refs/fuzz/<run>/<tool>/rust-N with its corpus, its crash artifacts and its
 # corpus as state. A Rust panic is a crash: libFuzzer writes the input and stops, so a piece can end
@@ -1304,7 +1304,8 @@ jobs:
           echo "patch-rs commit: $commit"
           # Nightly Rust plus cargo-fuzz; the stable patch-rs build is not used here.
           cat > "$RUNNER_TEMP/Containerfile.rust-fuzz" <<'CF'
-          FROM docker.io/library/rust:nightly-slim
+          FROM docker.io/library/rust:slim
+          RUN rustup toolchain install nightly --profile minimal && rustup default nightly
           RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
               && rm -rf /var/lib/apt/lists/*
           RUN cargo install cargo-fuzz --version $CARGO_FUZZ_VERSION --locked

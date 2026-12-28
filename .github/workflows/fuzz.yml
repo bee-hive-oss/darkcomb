@@ -68,8 +68,10 @@ name: Fuzz
 # same targets/<tool>/corpus on
 # private main. Night refs are refs/fuzz/<run>/<tool>/<role>-N and refs/fuzz/state/<tool>/<role>-N with
 # role c, compare or rust; push runs keep role shard, so the two never write the same state ref.
-# Night runs use the concurrency group fuzz-night and push runs fuzz-chain, so neither cancels or
-# replaces the other. The night window is NIGHT_PIECES (8) pieces of PIECE_MINUTES (20) = 160 minutes of
+# Every run of this workflow (the night schedule, a manual night, push and chained chunks, and
+# triage_backfill) shares the one concurrency group fuzz, with cancel-in-progress: false and queue: max,
+# so runs wait in line instead of overlapping and colliding when the merge job publishes to the private
+# corpus main. The night window is NIGHT_PIECES (8) pieces of PIECE_MINUTES (20) = 160 minutes of
 # AFL, in a job capped at 359 minutes, inside GitHub's 6-hour (360 minute) per-job cap with room for
 # setup, image builds and saves. Night runs never chain a next chunk.
 # A C shard's save that fails is retried 3 times; if it still fails the shard fails, so a night never
@@ -119,7 +121,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ (github.event_name == 'schedule' || inputs.night == true) && 'fuzz-night' || 'fuzz-chain' }}
+  group: fuzz
   cancel-in-progress: false
   queue: max
 

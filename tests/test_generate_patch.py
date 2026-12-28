@@ -159,3 +159,95 @@ def test_touched_files_keep_only_matching_ranked_spots(tmp_path: Path, capsys):
     with pytest.raises(SystemExit) as caught:
         args.func(args)
     assert "--aim" in str(caught.value)
+
+
+def _bare_aim(out: Path, seed: int, count: int) -> dict[str, bytes]:
+    argv = ["generate", "patch", "--out", str(out), "--seed", str(seed), "--count", str(count), "--aim"]
+    args = build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    return {item.name: item.read_bytes() for item in sorted(out.glob("*.patch"))}
+
+
+def _odd_count(files: dict[str, bytes]) -> int:
+    return sum(_theme(blob) == "odd-name" for blob in files.values())
+
+
+@pytest.fixture
+def bare_root(tmp_path: Path, monkeypatch) -> Path:
+    """A repo root with no local ranked.json and no private corpus anywhere."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr("darkcomb.generate.cmd.repo_root", lambda: root)
+    monkeypatch.setattr("darkcomb.private_corpus.repo_root", lambda: root)
+    monkeypatch.delenv("DARKCOMB_CORPUS", raising=False)
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
+    return root
+
+
+def _private_ranked(base: Path, theme: str = "odd-name") -> Path:
+    path = base / "targets" / "patch" / "results" / "ranked.json"
+    path.parent.mkdir(parents=True)
+    _write_ranked(path, _spots_for(theme, 30))
+    return path
+
+
+def test_bare_aim_reads_darkcomb_corpus_env_checkout(tmp_path: Path, monkeypatch, bare_root: Path):
+    corpus = tmp_path / "private"
+    _private_ranked(corpus)
+    monkeypatch.setenv("DARKCOMB_CORPUS", str(corpus))
+    even = _run(tmp_path / "even", seed=3, count=60)
+    favored = _bare_aim(tmp_path / "aim", seed=3, count=60)
+    assert _odd_count(even) == 10
+    assert _odd_count(favored) > _odd_count(even)
+
+
+def test_bare_aim_reads_corpus_dir_beside_repo(tmp_path: Path, bare_root: Path):
+    _private_ranked(bare_root / "_corpus")
+    even = _run(tmp_path / "even", seed=3, count=60)
+    favored = _bare_aim(tmp_path / "aim", seed=3, count=60)
+    assert _odd_count(even) == 10
+    assert _odd_count(favored) > _odd_count(even)
+
+
+def test_bare_aim_reads_runner_temp_corpus_repo(tmp_path: Path, monkeypatch, bare_root: Path):
+    runner_temp = tmp_path / "runner-temp"
+    _private_ranked(runner_temp / "corpus-repo")
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    even = _run(tmp_path / "even", seed=3, count=60)
+    favored = _bare_aim(tmp_path / "aim", seed=3, count=60)
+    assert _odd_count(even) == 10
+    assert _odd_count(favored) > _odd_count(even)
+
+
+def test_bare_aim_prefers_local_ranked_over_private_copy(tmp_path: Path, bare_root: Path):
+    local = bare_root / "results" / "patch" / "ranked.json"
+    local.parent.mkdir(parents=True)
+    _write_ranked(local, _spots_for("odd-name", 30))
+    # A private copy with no usable spots would leave the mix even if it were read.
+    _private_ranked(bare_root / "_corpus", theme="huge")
+    (bare_root / "_corpus" / "targets" / "patch" / "results" / "ranked.json").write_text(
+        json.dumps({"spots": []}), encoding="utf-8"
+    )
+    even = _run(tmp_path / "even", seed=3, count=60)
+    favored = _bare_aim(tmp_path / "aim", seed=3, count=60)
+    assert _odd_count(even) == 10
+    assert _odd_count(favored) > _odd_count(even)
+
+
+def test_explicit_aim_path_does_not_fall_back_to_private_copy(tmp_path: Path, bare_root: Path):
+    _private_ranked(bare_root / "_corpus")
+    missing = tmp_path / "missing.json"
+    argv = ["generate", "patch", "--out", str(tmp_path / "aim"), "--seed", "3", "--count", "5"]
+    args = build_parser().parse_args(argv + ["--aim", str(missing)])
+    with pytest.raises(SystemExit) as caught:
+        args.func(args)
+    assert str(caught.value) == f"ranked file not found: {missing}"
+
+
+def test_bare_aim_without_any_ranked_file_names_the_local_path(tmp_path: Path, bare_root: Path):
+    argv = ["generate", "patch", "--out", str(tmp_path / "aim"), "--seed", "3", "--count", "5", "--aim"]
+    args = build_parser().parse_args(argv)
+    with pytest.raises(SystemExit) as caught:
+        args.func(args)
+    local = bare_root / "results" / "patch" / "ranked.json"
+    assert str(caught.value) == f"ranked file not found: {local}"

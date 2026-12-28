@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from pathlib import Path
 
-from darkcomb import repo_root
+from darkcomb import private_corpus, repo_root
 
 
 def _modules() -> list[object]:
@@ -48,7 +49,7 @@ def register(subparsers) -> None:
         nargs="?",
         const="",
         default=None,
-        help="ranked json that favors themes; default is results/<format>/ranked.json",
+        help="ranked json that favors themes; default is results/<format>/ranked.json, else the private corpus copy",
     )
     command.add_argument(
         "--touched",
@@ -81,9 +82,33 @@ def _run(args) -> int:
     return 0
 
 
+def _default_ranked(format_name: str) -> Path:
+    """Ranked list for bare `--aim` (darkcomb #174).
+
+    The local `results/<format>/ranked.json` first, then the private corpus
+    copy under `targets/<format>/results/` (darkcomb #123), then the copy the
+    GitHub Fuzz workflow moves to `$RUNNER_TEMP/corpus-repo` before it seeds
+    a targeted run. Returns the local path when none exists, so the error
+    names it.
+    """
+    local = repo_root() / "results" / format_name / "ranked.json"
+    if local.is_file():
+        return local
+    parts = ("targets", format_name, "results", "ranked.json")
+    private = private_corpus.find(*parts)
+    if private is not None:
+        return private
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp:
+        moved = Path(runner_temp).joinpath("corpus-repo", *parts)
+        if moved.is_file():
+            return moved
+    return local
+
+
 def _load_aim(format_name: str, aim: str) -> list[tuple[str, int]]:
     if aim == "":
-        path = repo_root() / "results" / format_name / "ranked.json"
+        path = _default_ranked(format_name)
     else:
         path = Path(aim)
     if not path.is_file():

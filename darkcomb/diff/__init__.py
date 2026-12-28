@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 
 def register(subparsers) -> None:
@@ -45,6 +46,17 @@ def register(subparsers) -> None:
         help="private file of already-compared input hashes",
     )
     command.add_argument(
+        "--shrink-and-dedupe",
+        action="store_true",
+        help="also write one shrunk bucket per new divergence signature",
+    )
+    command.add_argument(
+        "--shrink-max-calls",
+        type=int,
+        default=300,
+        help="replay cap for shrinking each bucket (default 300)",
+    )
+    command.add_argument(
         "--jobs",
         type=int,
         default=1,
@@ -64,6 +76,15 @@ def _run(args) -> int:
         raise SystemExit("pass only one of --dry-run and --apply")
     mode = "apply" if args.apply else "dry-run"
     dest = Path(args.divergences) if args.divergences else None
+    dedupe = bool(getattr(args, "shrink_and_dedupe", False))
+    if dedupe and dest is None:
+        raise SystemExit("--shrink-and-dedupe needs --divergences")
+    extra: dict[str, Any] = {}
+    if dedupe:
+        extra = {
+            "shrink_and_dedupe": True,
+            "shrink_max_calls": args.shrink_max_calls,
+        }
     if args.ledger:
         from darkcomb.diff.ledger import compare_unseen
 
@@ -75,11 +96,16 @@ def _run(args) -> int:
             jobs=args.jobs,
             mode=mode,
             divergences=dest,
+            **extra,
         )
     elif args.corpus or looks_like_corpus(folder):
-        report = run_corpus_dir(root, args.target, folder, mode=mode, divergences=dest)
+        report = run_corpus_dir(
+            root, args.target, folder, mode=mode, divergences=dest, **extra
+        )
     else:
         report = run_folder(root, args.target, folder, jobs=args.jobs)
+        if dedupe:
+            report["buckets"] = 0
     json.dump(report, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

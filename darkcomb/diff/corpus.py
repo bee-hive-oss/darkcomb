@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +29,65 @@ from darkcomb.config import (
     text_setting,
 )
 from darkcomb.diff.compare import clustered_drafts, load_divergences
-from darkcomb.diff.runner import Plan, run_planned
+from darkcomb.diff.runner import Plan, has_diff_header, run_planned
 from darkcomb.findings.fingerprint import fingerprint
 
 _AFL_ID = re.compile(r"id:\d+")
 _HASH_NAME = re.compile(r"[0-9a-f]{64}")
+
+
+# Same seed runner.plan_input stages for a headerless input.
+_HEADERLESS_SEED = b"a\nb\nc\n"
+
+
+def candidate_replay(
+    originals: tuple[tuple[str, bytes], ...],
+    mode: str,
+    argv: tuple[str, ...],
+    gnu: str,
+    port: str,
+    limit: float,
+    approved: dict[str, str],
+):
+    """Replay callable for buckets: plan each candidate from its own bytes.
+
+    A candidate with a diff header uses ``corpus_plan``, like the corpus
+    compare. A headerless candidate uses the ``plan_input`` rule,
+    ``patch -i INPUT f`` with the ``a\\nb\\nc\\n`` seed.
+    """
+
+    def replay(candidate: bytes) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="darkcomb-bucket-") as tmp:
+            path = Path(tmp) / "candidate"
+            path.write_bytes(candidate)
+            if has_diff_header(candidate):
+                plan = corpus_plan(path, originals, mode, argv)
+            else:
+                plan = Plan(
+                    args=("-i", str(path.resolve()), "f"),
+                    stdin_path=None,
+                    seeds=(("f", _HEADERLESS_SEED),),
+                )
+            return run_planned("candidate", plan, gnu, port, limit, approved)
+
+    return replay
+
+
+def bucket_new_divergences(
+    divergences: Path,
+    fresh: list[tuple[dict[str, Any], bytes]],
+    replay,
+    max_calls: int,
+) -> int:
+    """Build and write buckets for this run's new divergences."""
+    from darkcomb.crashes.triage import refuse_inside_repo
+    from darkcomb.diff.buckets import build_buckets, write_buckets
+
+    refuse_inside_repo(divergences)
+    if not fresh:
+        return 0
+    buckets = build_buckets(fresh, replay, max_calls=max_calls)
+    return write_buckets(divergences, buckets)
 
 
 def looks_like_corpus(folder: Path) -> bool:
@@ -120,6 +175,8 @@ def run_corpus_dir(
     timeout: float | None = None,
     gnu_binary: str | None = None,
     port_binary: str | None = None,
+    shrink_and_dedupe: bool = False,
+    shrink_max_calls: int = 300,
 ) -> dict[str, Any]:
     """Compare every corpus file. Write only new divergences, and only outside the repo."""
     if not isinstance(folder, Path):
@@ -158,7 +215,7 @@ def run_corpus_dir(
     drafts = clustered_drafts(fresh)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)
-    return {
+    report: dict[str, Any] = {
         "schema": "darkcomb.diff.v1",
         "target": target,
         "mode": mode,
@@ -171,6 +228,12 @@ def run_corpus_dir(
         "known": known,
         "cases": cases,
     }
+    if shrink_and_dedupe and divergences is not None:
+        replay = candidate_replay(originals, mode, argv, gnu, port, limit, approved)
+        report["buckets"] = bucket_new_divergences(
+            divergences, fresh, replay, shrink_max_calls
+        )
+    return report
 
 
 def _input_files(folder: Path) -> list[Path]:

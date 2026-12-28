@@ -20,6 +20,8 @@ from darkcomb.diff.compare import clustered_drafts, load_divergences
 from darkcomb.diff.corpus import (
     _input_files,
     _write_divergences,
+    bucket_new_divergences,
+    candidate_replay,
     corpus_plan,
     known_label,
     mode_argv,
@@ -99,6 +101,8 @@ def compare_unseen(
     timeout: float | None = None,
     gnu_binary: str | None = None,
     port_binary: str | None = None,
+    shrink_and_dedupe: bool = False,
+    shrink_max_calls: int = 300,
 ) -> dict[str, Any]:
     """Compare inputs whose hash is not in the ledger. Write divergences only."""
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
@@ -146,7 +150,7 @@ def compare_unseen(
     save_ledger(ledger, seen)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)
-    return {
+    report: dict[str, Any] = {
         "schema": "darkcomb.diff.v1",
         "target": target,
         "mode": mode,
@@ -155,3 +159,9 @@ def compare_unseen(
         "divergences": len(drafts),
         "ledger_hashes": len(seen),
     }
+    if shrink_and_dedupe and divergences is not None:
+        replay = candidate_replay(originals, mode, argv, gnu, port, limit, approved)
+        report["buckets"] = bucket_new_divergences(
+            divergences, fresh, replay, shrink_max_calls
+        )
+    return report

@@ -11,8 +11,15 @@ so a later run only replays new files. `--shard N/M` gives each shard a fixed
 slice of the hashes, for a backfill fanned out over several runners. Each shard
 writes only its own files under `targets/<tool>/triage/shards/<N>-of-<M>/`.
 `--merge-shards` folds those shard files into `triaged.jsonl` and keeps one
-minimized reproducer per unique crash signature in
-`targets/<tool>/triage/<signature>/` (`repro`, `trace.txt`, `meta.json`).
+minimized reproducer per unique crash or hang signature in
+`targets/<tool>/triage/<signature>/` (`repro`, `trace.txt`, `meta.json`,
+`command.txt`, and `rust-trace.txt` when a Rust build was replayed).
+
+Buckets are maintainer-ready (#178): hangs get their own buckets, the
+representative is minimized with `afl-tmin` on the plain upstream binary when
+that works and keeps the signature (otherwise with the Python shrinker), and
+`meta.json` records the exact command, the upstream version, the kind, the
+minimizer and whether a debug Rust build reproduces it.
 
 `targets/<tool>/known.toml` is cross-referenced: an input or signature listed
 there is recorded as known and gets no new bucket.
@@ -51,6 +58,10 @@ from darkcomb.shrink.shrink import shrink
 SCHEMA = "darkcomb.crash-triage.v1"
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_MAX_CALLS = 300
+DEFAULT_UPSTREAM_VERSION = "2.8.1"
+DEFAULT_TMIN_TIMEOUT = 60.0
+DEFAULT_ARGS = ("-p0",)
+BUCKET_FILES = ("repro", "trace.txt", "meta.json", "command.txt", "rust-trace.txt")
 TOP_FRAMES = 3
 _SHARD = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 _SKIP_FRAME = ("__interceptor_", "__asan", "__sanitizer", "__ubsan", "__libc_", "_start")
@@ -131,6 +142,31 @@ def classify_replay(returncode: int, output: str, timed_out: bool) -> Replay:
         frames = (found.location,)
     sig = "crash-" + bug + ("-" + slug("_".join(frames)) if frames else "")
     return Replay("crash", sig, found.failure_type, frames, output)
+
+
+def hang_signature(output: str, args: tuple[str, ...]) -> str:
+    """Bucket name for a hang: top frames, else the timeout plus the argv group."""
+    frames = top_frames(output)
+    if frames:
+        return "hang-" + slug("_".join(frames))
+    group = slug(" ".join(args or DEFAULT_ARGS))
+    return "hang-timeout-" + group
+
+
+def command_argv(args: tuple[str, ...]) -> list[str]:
+    """The exact replay argv with the binary shown as `patch`."""
+    return ["patch", *(args or DEFAULT_ARGS)]
+
+
+def command_line(args: tuple[str, ...]) -> str:
+    """One line `patch <args> < repro`, with `{out}` and `{rej}` left as written."""
+    words = []
+    for word in command_argv(args):
+        if shlex.quote(word) != word and "{" not in word and "}" not in word:
+            words.append(shlex.quote(word))
+        else:
+            words.append(word)
+    return " ".join(words) + " < repro"
 
 
 def binary_runner(
@@ -278,12 +314,125 @@ def _same_bucket(run: Runner, args: tuple[str, ...], signature: str):
     return still
 
 
+def _same_bucket_kind(run: Runner, args: tuple[str, ...], signature: str, kind: str):
+    def still(candidate: bytes) -> bool:
+        check = run(candidate, args)
+        if check.kind != kind:
+            return False
+        if kind == "hang":
+            return hang_signature(check.output, args) == signature
+        return check.signature == signature
+
+    return still
+
+
 def _bucket_names(triage_dir: Path) -> set[str]:
     if not triage_dir.is_dir():
         return set()
     return {
-        p.name for p in triage_dir.iterdir() if p.is_dir() and p.name.startswith("crash-")
+        p.name
+        for p in triage_dir.iterdir()
+        if p.is_dir() and p.name.startswith(("crash-", "hang-"))
     }
+
+
+def _resolved_args(args: tuple[str, ...], work: Path) -> list[str]:
+    return [
+        arg.replace("{out}", str(work / "out.txt")).replace("{rej}", str(work / "rej.txt"))
+        for arg in (args or DEFAULT_ARGS)
+    ]
+
+
+def afl_tmin(
+    data: bytes,
+    plain_binary: str | None,
+    args: tuple[str, ...],
+    timeout: float = DEFAULT_TMIN_TIMEOUT,
+) -> bytes | None:
+    """Minimize with afl-tmin on the plain binary, or None when that fails."""
+    exe = shutil.which("afl-tmin")
+    if not exe or not plain_binary or not data:
+        return None
+    plain = str(Path(plain_binary).expanduser().resolve())
+    with tempfile.TemporaryDirectory(prefix="darkcomb-tmin-") as tmp:
+        work = Path(tmp)
+        src = work / "in.bin"
+        dst = work / "out.bin"
+        src.write_bytes(data)
+        argv = [
+            exe,
+            "-i",
+            str(src),
+            "-o",
+            str(dst),
+            "-m",
+            "none",
+            "-t",
+            str(max(1, int(timeout * 1000))),
+            "--",
+            plain,
+            *_resolved_args(args, work),
+        ]
+        env = dict(os.environ)
+        env.setdefault("AFL_NO_UI", "1")
+        try:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=work,
+                env=env,
+                timeout=max(timeout * 4, timeout + 30),
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if not dst.is_file():
+            return None
+        out = dst.read_bytes()
+    if not out or len(out) > len(data):
+        return None
+    return out
+
+
+def rust_replay(
+    rust_binary: str | None, data: bytes, args: tuple[str, ...], timeout: float, kind: str
+) -> tuple[bool | None, str | None]:
+    """Replay on a debug Rust build: (reproduces, trace) or (None, None)."""
+    if not rust_binary:
+        return None, None
+    binary = str(Path(rust_binary).expanduser().resolve())
+    with tempfile.TemporaryDirectory(prefix="darkcomb-rust-") as tmp:
+        work = Path(tmp)
+        argv = [binary, *_resolved_args(args, work)]
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=work,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return False, f"rust binary failed to start: {exc}\n"
+        timed_out = False
+        try:
+            out, err = proc.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            out, err = proc.communicate()
+            timed_out = True
+    text = ((err or b"") + (out or b""))[:MAX_INPUT].decode("utf-8", "replace")
+    if timed_out:
+        return kind == "hang", "timeout\n" + text
+    crashed = proc.returncode is not None and (
+        proc.returncode < 0 or "panicked at" in text
+    )
+    if kind == "hang":
+        return False, text
+    return crashed, text
 
 
 def triage_shard(
@@ -294,6 +443,11 @@ def triage_shard(
     *,
     minimize: bool = True,
     max_calls: int = DEFAULT_MAX_CALLS,
+    tmin_binary: str | None = None,
+    rust_binary: str | None = None,
+    upstream_version: str = DEFAULT_UPSTREAM_VERSION,
+    tmin_timeout: float = DEFAULT_TMIN_TIMEOUT,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> dict[str, int]:
     """Replay this shard's new inputs and write only this shard's files."""
     n, m = shard
@@ -334,7 +488,11 @@ def triage_shard(
         args = read_args(path.with_name(path.name + ".argv"))
         result = run(data, args)
         counts["replayed"] += 1
-        known_hit = is_known(known, name, digest, result.signature)
+        signature = result.signature
+        if result.kind == "hang":
+            signature = hang_signature(result.output, args)
+            result = result._replace(signature=signature, frames=top_frames(result.output))
+        known_hit = is_known(known, name, digest, signature)
         rows.append(
             {
                 "schema": SCHEMA,
@@ -345,7 +503,7 @@ def triage_shard(
                     if result.kind == "crash"
                     else result.kind
                 ),
-                "signature": result.signature,
+                "signature": signature,
                 "known": known_hit,
             }
         )
@@ -357,28 +515,53 @@ def triage_shard(
             counts["no_repro"] += 1
         if known_hit:
             counts["known"] += 1
-        if result.kind == "crash" and not known_hit:
-            prev = best.get(result.signature)
+        if result.kind in ("crash", "hang") and not known_hit:
+            prev = best.get(signature)
             if prev is None or len(data) < len(prev[0]):
-                best[result.signature] = (data, result, digest, args)
-    existing = _bucket_names(triage_dir)
+                best[signature] = (data, result, digest, args)
     for signature, (data, result, digest, args) in sorted(best.items()):
-        if signature in existing:
-            continue
-        small, final = data, result
+        existing = triage_dir / signature / "repro"
+        small, final, minimizer = data, result, "none"
         if minimize:
-            shrunk = shrink(
-                data, _same_bucket(run, args, signature), max_calls=max_calls
-            )
-            candidate = shrunk["data"]
-            if candidate and len(candidate) <= len(data):
-                check = run(candidate, args)
-                if check.signature == signature:
-                    small, final = candidate, check
+            tmin = afl_tmin(data, tmin_binary, args, tmin_timeout)
+            kept = False
+            if tmin is not None:
+                check = run(tmin, args)
+                check_sig = (
+                    hang_signature(check.output, args)
+                    if check.kind == "hang"
+                    else check.signature
+                )
+                if check.kind == result.kind and check_sig == signature:
+                    small = tmin
+                    final = check._replace(signature=signature)
+                    minimizer = "afl-tmin"
+                    kept = True
+            if not kept:
+                shrunk = shrink(
+                    data, _same_bucket_kind(run, args, signature, result.kind), max_calls=max_calls
+                )
+                candidate = shrunk["data"]
+                minimizer = "shrink"
+                if candidate and len(candidate) <= len(data):
+                    check = run(candidate, args)
+                    check_sig = (
+                        hang_signature(check.output, args)
+                        if check.kind == "hang"
+                        else check.signature
+                    )
+                    if check.kind == result.kind and check_sig == signature:
+                        small, final = candidate, check._replace(signature=signature)
+        if existing.is_file() and existing.stat().st_size <= len(small):
+            continue
+        rust_ok, rust_text = rust_replay(rust_binary, small, args, timeout, result.kind)
         bucket = out / signature
         bucket.mkdir(parents=True, exist_ok=True)
         (bucket / "repro").write_bytes(small)
         (bucket / "trace.txt").write_text(final.output, encoding="utf-8")
+        (bucket / "command.txt").write_text(command_line(args) + "\n", encoding="utf-8")
+        if rust_text is not None:
+            (bucket / "rust-trace.txt").write_text(rust_text, encoding="utf-8")
         meta = {
             "schema": SCHEMA,
             "tool": tool,
@@ -389,6 +572,11 @@ def triage_shard(
             "source_size": len(data),
             "repro_sha256": hashlib.sha256(small).hexdigest(),
             "repro_size": len(small),
+            "command": command_argv(args),
+            "upstream_version": upstream_version,
+            "kind": result.kind,
+            "minimizer": minimizer,
+            "rust_reproduces": rust_ok,
         }
         (bucket / "meta.json").write_text(
             json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -422,9 +610,11 @@ def merge_shards(corpus: Path, tool: str) -> dict[str, int]:
                 elif not target.is_dir():
                     counts["new_buckets"] += 1
                 target.mkdir(parents=True, exist_ok=True)
-                for fname in ("repro", "trace.txt", "meta.json"):
+                for fname in BUCKET_FILES:
                     if (bucket / fname).is_file():
                         shutil.copyfile(bucket / fname, target / fname)
+                    elif fname in ("command.txt", "rust-trace.txt") and (target / fname).exists():
+                        (target / fname).unlink()
         shutil.rmtree(shards)
     triage_dir.mkdir(parents=True, exist_ok=True)
     (triage_dir / "triaged.jsonl").write_text(
@@ -456,6 +646,11 @@ def run_sanitize(args) -> int:
         shard,
         minimize=not args.no_minimize,
         max_calls=args.max_calls,
+        tmin_binary=args.tmin_binary,
+        rust_binary=args.rust_binary,
+        upstream_version=args.upstream_version,
+        tmin_timeout=args.tmin_timeout,
+        timeout=args.timeout,
     )
     print(
         f"triage shard {shard[0]}/{shard[1]}: "

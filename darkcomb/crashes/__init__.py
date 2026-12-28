@@ -62,6 +62,22 @@ def register(subparsers) -> None:
     sanitize.add_argument("--max-calls", type=int, default=300, help="replays per minimization")
     sanitize.add_argument("--no-minimize", action="store_true", help="keep the smallest raw input")
     sanitize.add_argument(
+        "--tmin-binary",
+        default=None,
+        help="plain upstream tool for afl-tmin minimization (for example /opt/gnu/patch-2.8.1-plain/bin/patch)",
+    )
+    sanitize.add_argument(
+        "--rust-binary",
+        default=None,
+        help="debug Rust build to replay each minimized reproducer on",
+    )
+    sanitize.add_argument(
+        "--upstream-version", default="2.8.1", help="upstream release version recorded in each bucket"
+    )
+    sanitize.add_argument(
+        "--tmin-timeout", type=float, default=60.0, help="seconds for afl-tmin per execution"
+    )
+    sanitize.add_argument(
         "--merge-shards",
         action="store_true",
         help="fold triage/shards/* into triaged.jsonl and the per-signature buckets",

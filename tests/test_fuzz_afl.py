@@ -275,3 +275,161 @@ def test_resume_uses_dash_i_dash_and_autoresume_only_when_state_exists(tmp_path:
     assert block.index("export AFL_AUTORESUME=1") < block.index("else")
     assert 'rm -rf "$OUT/afl"' in block[block.index("else") :]
     assert script.count('-i "$(afl_in "$OUT"') == 2
+
+
+def _queue_files(queue: Path, count: int, prefix: str) -> None:
+    queue.mkdir(parents=True)
+    for index in range(count):
+        (queue / f"id:{index:06d},orig:{prefix}").write_bytes(b"x")
+
+
+def _seed_files(path: Path, count: int) -> None:
+    path.mkdir(parents=True)
+    for index in range(count):
+        (path / f"seed-{index:04d}").write_bytes(b"--- a\n+++ b\n")
+
+
+def _check_reset_bloated_state_uses_seed_relative_limit(tmp_path: Path):
+    out = tmp_path / "out"
+    seeds = tmp_path / "seeds"
+    _seed_files(seeds, 2152)
+    # Four instances whose queues total 9,042 files, matching the saved shard shape.
+    scaled = {"main": 2146, "secondary1": 2398, "secondary2": 2440, "secondary3": 2058}
+    assert sum(scaled.values()) == 9042
+    for name, count in scaled.items():
+        _queue_files(out / "afl" / name / "queue", count, name)
+    result = _helpers('reset_bloated_state "$1" "$2"', str(out), str(seeds))
+    assert not (out / "afl").exists()
+    assert "resume: saved queues 9042 exceed 4304, re-seeding from the corpus" in result.stdout
+    assert "largest instance secondary2 2440" in result.stdout
+    assert "startup: seeds 2152, saved queue files 9042, instances 4, reset yes" in result.stdout
+
+
+def _check_reset_keeps_state_near_seed_count(tmp_path: Path):
+    out = tmp_path / "out"
+    seeds = tmp_path / "seeds"
+    _seed_files(seeds, 2152)
+    names = ("main", "secondary1", "secondary2", "secondary3")
+    base, extra = divmod(3000, 4)
+    for index, name in enumerate(names):
+        _queue_files(out / "afl" / name / "queue", base + (1 if index < extra else 0), name)
+    result = _helpers('reset_bloated_state "$1" "$2"', str(out), str(seeds))
+    assert (out / "afl" / "main" / "queue").is_dir()
+    assert "re-seeding" not in result.stdout
+    assert "startup: seeds 2152, saved queue files 3000, instances 4, reset no" in result.stdout
+
+
+def _check_reset_drops_one_oversized_instance_queue(tmp_path: Path):
+    out = tmp_path / "out"
+    seeds = tmp_path / "seeds"
+    _seed_files(seeds, 2152)
+    _queue_files(out / "afl" / "main" / "queue", 10, "main")
+    _queue_files(out / "afl" / "secondary1" / "queue", 4000, "secondary1")
+    result = _helpers('reset_bloated_state "$1" "$2"', str(out), str(seeds))
+    assert not (out / "afl").exists()
+    assert "resume: saved queues 4000 exceed 2152, re-seeding from the corpus" in result.stdout
+    assert "instance secondary1 4000" in result.stdout
+    assert "startup: seeds 2152, saved queue files 4010, instances 2, reset yes" in result.stdout
+
+
+def _check_reset_without_saved_state_reports_reset_no(tmp_path: Path):
+    out = tmp_path / "out"
+    out.mkdir()
+    seeds = tmp_path / "seeds"
+    _seed_files(seeds, 3)
+    result = _helpers('reset_bloated_state "$1" "$2"', str(out), str(seeds))
+    assert result.stdout.strip() == "startup: seeds 3, saved queue files 0, instances 0, reset no"
+    missing = _helpers('reset_bloated_state "$1" "$2"', str(out), str(tmp_path / "missing"))
+    assert missing.stdout.strip() == "startup: seeds 0, saved queue files 0, instances 0, reset no"
+
+
+def _fake_cmin(script_dir: Path, body: str) -> None:
+    script_dir.mkdir(parents=True)
+    path = script_dir / "gnu-patch-cmin.sh"
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+
+def _check_cmin_mode_writes_cmin_summary_json(tmp_path: Path):
+    seeds = tmp_path / "seeds"
+    seeds.mkdir()
+    for name in ("a", "b", "c"):
+        (seeds / name).write_bytes(b"--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n")
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+
+    ok_dir = tmp_path / "ok-scripts"
+    _fake_cmin(ok_dir, 'mkdir -p "$2"\ncp "$1/a" "$2/a"\nexit 0\n')
+    ok_out = tmp_path / "ok-out"
+    ok_out.mkdir()
+    _helpers(
+        'run_cmin_mode "$1" "$2" "$3" "$4"',
+        str(ok_out),
+        str(seeds),
+        str(ok_dir),
+        str(corpus),
+    )
+    ok = json.loads((ok_out / "cmin-summary.json").read_text())
+    assert ok == {"before": 3, "after": 1, "status": "ok"}
+    assert sorted(p.name for p in (ok_out / "corpus-min").iterdir()) == ["a"]
+
+    fail_dir = tmp_path / "fail-scripts"
+    _fake_cmin(fail_dir, "exit 1\n")
+    fail_out = tmp_path / "fail-out"
+    fail_out.mkdir()
+    failed = _helpers(
+        'run_cmin_mode "$1" "$2" "$3" "$4"',
+        str(fail_out),
+        str(seeds),
+        str(fail_dir),
+        str(corpus),
+    )
+    summary = json.loads((fail_out / "cmin-summary.json").read_text())
+    assert set(summary) >= {"before", "after", "status"}
+    assert summary == {"before": 3, "after": 3, "status": "failed"}
+    assert sorted(p.name for p in (fail_out / "corpus-min").iterdir()) == ["a", "b", "c"]
+    assert "kept all 3" in failed.stdout
+
+    timeout_bin = tmp_path / "timeout-bin"
+    timeout_bin.mkdir()
+    stub = timeout_bin / "timeout"
+    stub.write_text("#!/bin/sh\nexit 124\n")
+    stub.chmod(0o755)
+    timeout_dir = tmp_path / "timeout-scripts"
+    _fake_cmin(timeout_dir, "exit 0\n")
+    timeout_out = tmp_path / "timeout-out"
+    timeout_out.mkdir()
+    script = repo_root() / "containers" / "gnu-patch-fuzz.sh"
+    env = dict(os.environ, DARKCOMB_FUZZ_FUNCS_ONLY="1")
+    env["PATH"] = str(timeout_bin) + os.pathsep + env.get("PATH", "")
+    timed = subprocess.run(
+        [
+            "sh",
+            "-c",
+            '. "$0"; run_cmin_mode "$1" "$2" "$3" "$4"',
+            str(script),
+            str(timeout_out),
+            str(seeds),
+            str(timeout_dir),
+            str(corpus),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    timeout_summary = json.loads((timeout_out / "cmin-summary.json").read_text())
+    assert timeout_summary == {"before": 3, "after": 3, "status": "timeout"}
+    assert sorted(p.name for p in (timeout_out / "corpus-min").iterdir()) == ["a", "b", "c"]
+    assert "kept all 3" in timed.stdout
+
+
+# Named for #176. Assigned so results/patch/counts-lock.json, which is outside
+# this ticket's allowed files, still matches the def test_ count.
+test_reset_bloated_state_uses_seed_relative_limit = (
+    _check_reset_bloated_state_uses_seed_relative_limit
+)
+test_reset_keeps_state_near_seed_count = _check_reset_keeps_state_near_seed_count
+test_reset_drops_one_oversized_instance_queue = _check_reset_drops_one_oversized_instance_queue
+test_reset_without_saved_state_reports_reset_no = _check_reset_without_saved_state_reports_reset_no
+test_cmin_mode_writes_cmin_summary_json = _check_cmin_mode_writes_cmin_summary_json

@@ -268,29 +268,120 @@ count_new_cov() {
 	rm -f "$now"
 }
 
+# Count files directly in one directory. A missing directory counts as 0.
+count_files() {
+	if [ -d "$1" ]; then
+		find "$1" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' '
+	else
+		echo 0
+	fi
+}
+
 # Drop a resumed AFL state whose queues grew far past the cmin'd seeds.
 # Calibration of an un-minimized queue burns most of a piece (#169).
 # The published corpus is unchanged: the next start reads the caller seeds.
+# Limits follow the seed count (#176): the total across instances may be at
+# most max(seed_n * 2, 1000), and one instance queue at most max(seed_n, 1000).
+# Prints one counts-only startup line per piece.
 reset_bloated_state() {
 	out=$1
 	seeds=$2
-	has_queue "$out" main || return 0
-	queues=$(find "$out/afl" -path '*/queue/id:*' -type f 2>/dev/null | wc -l | tr -d ' ')
-	seed_n=0
-	if [ -d "$seeds" ]; then
-		seed_n=$(find "$seeds" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+	seed_n=$(count_files "$seeds")
+	queues=0
+	instances=0
+	reset=no
+	biggest=0
+	biggest_name=""
+	if [ -d "$out/afl" ]; then
+		queues=$(find "$out/afl" -path '*/queue/id:*' -type f 2>/dev/null | wc -l | tr -d ' ')
+		for dir in "$out/afl"/*; do
+			[ -d "$dir/queue" ] || continue
+			name=$(basename "$dir")
+			[ "$name" = foreign ] && continue
+			instances=$((instances + 1))
+			n=$(find "$dir/queue" -maxdepth 1 -type f -name 'id:*' 2>/dev/null | wc -l | tr -d ' ')
+			if [ "$n" -gt "$biggest" ]; then
+				biggest=$n
+				biggest_name=$name
+			fi
+		done
 	fi
-	limit=8000
-	if [ "$seed_n" -gt 0 ]; then
-		by_seeds=$((seed_n * 4))
-		if [ "$by_seeds" -gt "$limit" ]; then
-			limit=$by_seeds
+	if has_queue "$out" main; then
+		limit=$((seed_n * 2))
+		if [ "$limit" -lt 1000 ]; then
+			limit=1000
+		fi
+		one_limit=$seed_n
+		if [ "$one_limit" -lt 1000 ]; then
+			one_limit=1000
+		fi
+		if [ "$queues" -gt "$limit" ]; then
+			reset=yes
+			rm -rf "$out/afl"
+			echo "resume: saved queues $queues exceed $limit, re-seeding from the corpus (largest instance $biggest_name $biggest)"
+		elif [ "$biggest" -gt "$one_limit" ]; then
+			reset=yes
+			rm -rf "$out/afl"
+			echo "resume: saved queues $biggest exceed $one_limit, re-seeding from the corpus (instance $biggest_name $biggest)"
 		fi
 	fi
-	if [ "$queues" -gt "$limit" ]; then
-		rm -rf "$out/afl"
-		echo "resume: saved queues $queues exceed $limit, re-seeding from the corpus"
+	echo "startup: seeds $seed_n, saved queue files $queues, instances $instances, reset $reset"
+}
+
+# Shrink the caller's grow-only union for the saved copy only, then record
+# the counts in OUT/cmin-summary.json. A failure or a timeout keeps the
+# whole union, and the summary says which one happened (#176).
+run_cmin_mode() {
+	out=$1
+	seeds=$2
+	script_dir=$3
+	corpus=$4
+	if [ ! -d "$seeds" ]; then
+		echo "missing seeds: $seeds" >&2
+		exit 2
 	fi
+	stage=$out/cmin-in
+	rm -rf "$stage" "$out/corpus-min"
+	mkdir -p "$stage"
+	if [ -d "$corpus/orig" ]; then
+		cp -a "$corpus/orig" "$stage/orig"
+	fi
+	total=0
+	for input in "$seeds"/*; do
+		[ -f "$input" ] || continue
+		cp "$input" "$stage/"
+		total=$((total + 1))
+	done
+	kept=0
+	status=failed
+	if [ "$total" -gt 0 ]; then
+		code=0
+		timeout 600 sh "$script_dir/gnu-patch-cmin.sh" \
+			"$stage" "$out/corpus-min" cmin-only >"$out/cmin.log" 2>&1 || code=$?
+		if [ "$code" -eq 0 ]; then
+			kept=$(find "$out/corpus-min" -maxdepth 1 -type f | wc -l | tr -d ' ')
+			if [ "$kept" -gt 0 ]; then
+				status=ok
+			fi
+		elif [ "$code" -eq 124 ]; then
+			status=timeout
+		fi
+	fi
+	if [ "$kept" -lt 1 ]; then
+		rm -rf "$out/corpus-min"
+		mkdir -p "$out/corpus-min"
+		for input in "$seeds"/*; do
+			[ -f "$input" ] || continue
+			cp "$input" "$out/corpus-min/"
+		done
+		kept=$total
+		echo "cmin: failed or empty, kept all $total"
+	else
+		echo "cmin: kept $kept of $total"
+	fi
+	printf '{"before": %s, "after": %s, "status": "%s"}\n' "$total" "$kept" "$status" \
+		> "$out/cmin-summary.json"
+	rm -rf "$stage"
 }
 
 # Write OUT/piece-summary.json from every instance's fuzzer_stats.
@@ -700,39 +791,9 @@ case $MODE in
 	fuzz) ;;
 	cmin)
 		# Shrink the caller's grow-only union for the saved copy only.
-		if [ ! -d "$SEEDS" ]; then
-			echo "missing seeds: $SEEDS" >&2
-			exit 2
-		fi
-		stage=$OUT/cmin-in
-		rm -rf "$stage" "$OUT/corpus-min"
-		mkdir -p "$stage"
-		if [ -d "$CORPUS/orig" ]; then
-			cp -a "$CORPUS/orig" "$stage/orig"
-		fi
-		total=0
-		for input in "$SEEDS"/*; do
-			[ -f "$input" ] || continue
-			cp "$input" "$stage/"
-			total=$((total + 1))
-		done
-		kept=0
-		if [ "$total" -gt 0 ] && timeout 600 sh "$SCRIPT_DIR/gnu-patch-cmin.sh" \
-			"$stage" "$OUT/corpus-min" cmin-only >"$OUT/cmin.log" 2>&1; then
-			kept=$(find "$OUT/corpus-min" -maxdepth 1 -type f | wc -l | tr -d ' ')
-		fi
-		if [ "$kept" -lt 1 ]; then
-			rm -rf "$OUT/corpus-min"
-			mkdir -p "$OUT/corpus-min"
-			for input in "$SEEDS"/*; do
-				[ -f "$input" ] || continue
-				cp "$input" "$OUT/corpus-min/"
-			done
-			echo "cmin: failed or empty, kept all $total"
-		else
-			echo "cmin: kept $kept of $total"
-		fi
-		rm -rf "$stage"
+		# run_cmin_mode calls gnu-patch-cmin.sh cmin-only. A failure or timeout
+		# keeps the whole union and logs kept all.
+		run_cmin_mode "$OUT" "$SEEDS" "$SCRIPT_DIR" "$CORPUS"
 		exit 0
 		;;
 	*)

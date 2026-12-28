@@ -83,7 +83,9 @@ cmin_saved() {
 }
 
 if [ "$ONLY" = cmin-only ]; then
+	cmin_started=$(date +%s)
 	cmin_saved
+	echo "cmin seconds: $(( $(date +%s) - cmin_started ))" >&2
 	kept=0
 	for input in "$STAGE/cmin"/*; do
 		[ -f "$input" ] || continue

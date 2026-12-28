@@ -277,6 +277,18 @@ count_files() {
 	fi
 }
 
+# Remove OUT/afl and, when it is a ramdisk symlink, the ramdisk directory too.
+drop_afl_state() {
+	out=$1
+	if [ -L "$out/afl" ]; then
+		ram=$(readlink "$out/afl")
+		rm -f "$out/afl"
+		rm -rf "$ram"
+	else
+		rm -rf "$out/afl"
+	fi
+}
+
 # Drop a resumed AFL state whose queues grew far past the cmin'd seeds.
 # Calibration of an un-minimized queue burns most of a piece (#169).
 # The published corpus is unchanged: the next start reads the caller seeds.
@@ -317,11 +329,11 @@ reset_bloated_state() {
 		fi
 		if [ "$queues" -gt "$limit" ]; then
 			reset=yes
-			rm -rf "$out/afl"
+			drop_afl_state "$out"
 			echo "resume: saved queues $queues exceed $limit, re-seeding from the corpus (largest instance $biggest_name $biggest)"
 		elif [ "$biggest" -gt "$one_limit" ]; then
 			reset=yes
-			rm -rf "$out/afl"
+			drop_afl_state "$out"
 			echo "resume: saved queues $biggest exceed $one_limit, re-seeding from the corpus (instance $biggest_name $biggest)"
 		fi
 	fi
@@ -408,7 +420,7 @@ write_piece_summary() {
 		fi
 	done
 	# shellcheck disable=SC2086
-	awk -v piece="$piece" -v minutes="$minutes" -v shard="$shard" -v newcov="$new_cov" '
+	awk -v piece="$piece" -v minutes="$minutes" -v shard="$shard" -v newcov="$new_cov" -v profile="${PROFILE:-default}" '
 		function num(v) {
 			sub(/%$/, "", v)
 			if (v ~ /^-?[0-9]+(\.[0-9]+)?$/) return v
@@ -451,7 +463,7 @@ write_piece_summary() {
 				body = body sep sprintf("{\"name\": \"%s\", \"corpus_count\": %s, \"execs_done\": %s, \"execs_per_sec\": %s, \"stability\": %s, \"bitmap_cvg\": %s, \"saved_crashes\": %s, \"saved_hangs\": %s, \"edges_found\": %s, \"total_edges\": %s, \"run_time\": %s}", name, cc, ed, pick("execs_per_sec", ""), pick("stability", "stability_factor"), pick("bitmap_cvg", ""), sc, sh, pick("edges_found", ""), pick("total_edges", ""), pick("run_time", ""))
 				sep = ", "
 			}
-			printf "{\"schema\": \"darkcomb.fuzz-piece.v1\", \"piece\": %d, \"shard\": %d, \"minutes\": %d, \"new_coverage_inputs\": %d, \"instances\": [%s], \"totals\": {\"corpus_count\": %d, \"execs_done\": %.0f, \"saved_crashes\": %d, \"saved_hangs\": %d}}\n", piece, shard, minutes, newcov, body, corpus_max, execs, crashes, hangs
+			printf "{\"schema\": \"darkcomb.fuzz-piece.v1\", \"piece\": %d, \"shard\": %d, \"minutes\": %d, \"profile\": \"%s\", \"new_coverage_inputs\": %d, \"instances\": [%s], \"totals\": {\"corpus_count\": %d, \"execs_done\": %.0f, \"saved_crashes\": %d, \"saved_hangs\": %d}}\n", piece, shard, minutes, profile, newcov, body, corpus_max, execs, crashes, hangs
 		}
 	' $dirs > "$out/piece-summary.json.tmp"
 	mv "$out/piece-summary.json.tmp" "$out/piece-summary.json"
@@ -673,8 +685,12 @@ launch_afl() {
 	shift
 	cd "$work" || exit 2
 	if [ "$kind" = main ]; then
+		main_env=""
+		if [ "${PROFILE:-default}" = plain ]; then
+			main_env="-u AFL_USE_ASAN -u AFL_USE_UBSAN"
+		fi
 		# shellcheck disable=SC2086
-		exec env AFL_DISABLE_TRIM=1 \
+		exec env $main_env AFL_DISABLE_TRIM=1 \
 			afl-fuzz -i "$(afl_in "$OUT" main "$INPUTS")" -o "$OUT/afl" -S main \
 			$extra -x "$DICT" -V "$LIMIT" -m none \
 			-- "$bin" "$@"
@@ -687,11 +703,136 @@ launch_afl() {
 	if [ -n "$preload" ]; then
 		pre_env="AFL_PRELOAD=$preload DARKCOMB_PATCH_OUT=$outpath DARKCOMB_PATCH_REJ=$rejpath"
 	fi
+	san_env="-u AFL_USE_ASAN -u AFL_USE_UBSAN"
+	if [ "${PROFILE:-default}" = asan ]; then
+		san_env=""
+	fi
 	# shellcheck disable=SC2086
-	exec env -u AFL_USE_ASAN -u AFL_USE_UBSAN $sec_env $pre_env \
+	exec env $san_env $sec_env $pre_env \
 		afl-fuzz -i "$(afl_in "$OUT" "$name" "$INPUTS")" -o "$OUT/afl" \
 		-S "$name" $extra -x "$DICT" -V "$LIMIT" -m none \
 		-- "$bin" "$@"
+}
+
+
+# Binary paths used by profile helpers. The run below sets the same paths.
+BINARY=${BINARY:-/opt/gnu/patch-2.8.1/bin/patch}
+PLAIN_BINARY=${PLAIN_BINARY:-/opt/gnu/patch-2.8.1-plain/bin/patch}
+
+# FUZZ_PROFILE (#177): asan, cmplog, or plain. Unset or empty is default,
+# which keeps today's layout. Any other value is rejected by the caller.
+fuzz_profile() {
+	case ${FUZZ_PROFILE:-} in
+		'') printf '%s\n' default ;;
+		asan|cmplog|plain) printf '%s\n' "${FUZZ_PROFILE}" ;;
+		*)
+			echo "FUZZ_PROFILE must be asan, cmplog, plain, or unset" >&2
+			return 2
+			;;
+	esac
+}
+
+# Binary for one instance. Index 0 is main.
+profile_binary() {
+	index=$1
+	profile=$2
+	case $profile in
+		asan) printf '%s\n' "${BINARY}" ;;
+		plain) printf '%s\n' "${PLAIN_BINARY}" ;;
+		*)
+			if [ "$index" -eq 0 ]; then
+				printf '%s\n' "${BINARY}"
+			else
+				printf '%s\n' "${PLAIN_BINARY}"
+			fi
+			;;
+	esac
+}
+
+# Print yes when this instance gets -c. With no secondary, -c goes on main.
+# The cmplog profile gives -c to every secondary. Other profiles keep -c
+# on secondary1 only.
+profile_wants_cmplog() {
+	index=$1
+	profile=$2
+	secondaries=$3
+	if [ "$secondaries" -lt 1 ]; then
+		if [ "$index" -eq 0 ]; then
+			printf '%s\n' yes
+		else
+			printf '%s\n' no
+		fi
+		return
+	fi
+	if [ "$profile" = cmplog ]; then
+		if [ "$index" -ge 1 ]; then
+			printf '%s\n' yes
+		else
+			printf '%s\n' no
+		fi
+		return
+	fi
+	if [ "$index" -eq 1 ]; then
+		printf '%s\n' yes
+	else
+		printf '%s\n' no
+	fi
+}
+
+# True when the ramdisk root is a writable directory with at least 1 GiB free.
+shm_available() {
+	root=$1
+	[ -d "$root" ] && [ -w "$root" ] || return 1
+	free_kb=$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	case $free_kb in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$free_kb" -ge 1048576 ]
+}
+
+# Put OUT/afl on the ramdisk when FUZZ_RAMDISK=1 and the ramdisk is usable.
+# A restored OUT/afl is moved onto the ramdisk. A ramdisk left by an earlier
+# piece of this job is reused when OUT/afl has nothing to restore.
+prepare_ramdisk() {
+	out=$1
+	shard=$2
+	shm=${3:-/dev/shm}
+	if [ "${FUZZ_RAMDISK:-}" != 1 ]; then
+		return 0
+	fi
+	if ! shm_available "$shm"; then
+		echo "ramdisk: unavailable, using OUT"
+		if [ -L "$out/afl" ]; then
+			finish_ramdisk "$out"
+		fi
+		return 0
+	fi
+	ram=$shm/darkcomb-afl-$shard
+	if [ -L "$out/afl" ]; then
+		return 0
+	fi
+	if [ -d "$out/afl" ] && [ -n "$(find "$out/afl" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+		rm -rf "$ram"
+		mv "$out/afl" "$ram"
+	else
+		rm -rf "$out/afl"
+		mkdir -p "$ram"
+	fi
+	ln -s "$ram" "$out/afl"
+}
+
+# Copy ramdisk files back so OUT/afl is a normal directory again. The
+# ramdisk copy stays, so the next piece of this job can reuse it.
+finish_ramdisk() {
+	out=$1
+	if [ -L "$out/afl" ]; then
+		ram=$(readlink "$out/afl")
+		rm -f "$out/afl"
+		mkdir -p "$out/afl"
+		if [ -d "$ram" ]; then
+			cp -a "$ram/." "$out/afl/"
+		fi
+	fi
 }
 
 # Tests source this file for the helpers above and stop here.
@@ -769,6 +910,7 @@ fi
 PIECE=${FUZZ_PIECE:-1}
 SHARD=${FUZZ_SHARD:-1}
 MODE=${FUZZ_MODE:-fuzz}
+PROFILE=$(fuzz_profile) || exit 2
 for value in "$PIECE" "$SHARD"; do
 	case $value in
 		''|*[!0-9]*)
@@ -863,6 +1005,7 @@ fi
 secondaries=$((cores - 1))
 # Resume from a saved main queue. Without one, start clean from the seeds.
 # A bloated saved queue is dropped first so this piece starts from the seeds.
+prepare_ramdisk "$OUT" "$SHARD" "${FUZZ_SHM:-/dev/shm}"
 reset_bloated_state "$OUT" "$INPUTS"
 if has_queue "$OUT" main; then
 	export AFL_AUTORESUME=1
@@ -873,7 +1016,11 @@ if has_queue "$OUT" main; then
 	echo "resume: saved AFL state found"
 	stage_foreign "$OUT" "$SEEDS"
 else
-	rm -rf "$OUT/afl"
+	if [ -L "$OUT/afl" ]; then
+		drop_afl_state "$OUT"
+	else
+		rm -rf "$OUT/afl"
+	fi
 	echo "resume: no saved AFL state, starting from seeds"
 fi
 snapshot_cov "$OUT"
@@ -949,11 +1096,11 @@ main_extra="-p $(schedule_for 0)"
 if [ "$mopt" -eq 0 ]; then
 	main_extra="$main_extra -L 0"
 fi
-if [ "$secondaries" -lt 1 ]; then
+if [ "$(profile_wants_cmplog 0 "$PROFILE" "$secondaries")" = yes ]; then
 	main_extra="$main_extra -c $CMPLOG_BINARY"
 fi
 # shellcheck disable=SC2086
-setup_instance 0 main "$BINARY"
+setup_instance 0 main "$(profile_binary 0 "$PROFILE")"
 launch_afl main "$inst_work" main "$main_extra" 1 "" "" "" "$inst_bin" $inst_args \
 	>"$OUT/afl-fuzz.log" 2>&1 &
 main_pid=$!
@@ -972,7 +1119,7 @@ while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
 	if [ "$i" -eq "$mopt" ]; then
 		extra="$extra -L 0"
 	fi
-	if [ "$i" -eq 1 ]; then
+	if [ "$(profile_wants_cmplog "$i" "$PROFILE" "$secondaries")" = yes ]; then
 		extra="$extra -c $CMPLOG_BINARY"
 	fi
 	trim=0
@@ -980,7 +1127,7 @@ while [ "$i" -le "$secondaries" ] && [ "$stopping" -eq 0 ]; do
 		trim=1
 	fi
 	# shellcheck disable=SC2086
-	setup_instance "$i" "secondary$i" "$PLAIN_BINARY"
+	setup_instance "$i" "secondary$i" "$(profile_binary "$i" "$PROFILE")"
 	launch_afl secondary "$inst_work" "secondary$i" "$extra" "$trim" \
 		"$inst_preload" "$inst_out" "$inst_rej" "$inst_bin" $inst_args \
 		>"$OUT/afl-fuzz-secondary$i.log" 2>&1 &
@@ -1009,6 +1156,7 @@ for log in "$OUT/afl-fuzz.log" "$OUT"/afl-fuzz-secondary*.log; do
 done
 echo "afl-fuzz exit $status"
 
+finish_ramdisk "$OUT"
 mkdir -p "$OUT/crashes"
 # Prefix with the instance and the kind so a hang and a crash that share
 # an AFL id both survive. The differential harness reads this flat folder.

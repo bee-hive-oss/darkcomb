@@ -433,3 +433,159 @@ test_reset_keeps_state_near_seed_count = _check_reset_keeps_state_near_seed_coun
 test_reset_drops_one_oversized_instance_queue = _check_reset_drops_one_oversized_instance_queue
 test_reset_without_saved_state_reports_reset_no = _check_reset_without_saved_state_reports_reset_no
 test_cmin_mode_writes_cmin_summary_json = _check_cmin_mode_writes_cmin_summary_json
+
+
+def _profile_helpers(call: str, profile: str | None = None) -> subprocess.CompletedProcess:
+    script = repo_root() / "containers" / "gnu-patch-fuzz.sh"
+    env = dict(os.environ, DARKCOMB_FUZZ_FUNCS_ONLY="1")
+    env.pop("FUZZ_PROFILE", None)
+    if profile is not None:
+        env["FUZZ_PROFILE"] = profile
+    return subprocess.run(
+        ["sh", "-c", f'. "$0"; {call}', str(script)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def _check_unset_profile_keeps_todays_layout():
+    assert _profile_helpers("fuzz_profile").stdout.strip() == "default"
+    assert _profile_helpers("fuzz_profile", "").stdout.strip() == "default"
+    assert _profile_helpers("profile_binary 0 default").stdout.strip() == "/opt/gnu/patch-2.8.1/bin/patch"
+    assert _profile_helpers("profile_binary 1 default").stdout.strip() == "/opt/gnu/patch-2.8.1-plain/bin/patch"
+    assert _profile_helpers("profile_binary 2 default").stdout.strip() == "/opt/gnu/patch-2.8.1-plain/bin/patch"
+    assert _profile_helpers("profile_wants_cmplog 0 default 3").stdout.strip() == "no"
+    assert _profile_helpers("profile_wants_cmplog 1 default 3").stdout.strip() == "yes"
+    assert _profile_helpers("profile_wants_cmplog 2 default 3").stdout.strip() == "no"
+    assert _profile_helpers("profile_wants_cmplog 0 default 0").stdout.strip() == "yes"
+    script = (repo_root() / "containers" / "gnu-patch-fuzz.sh").read_text(encoding="utf-8")
+    launch = script[script.index("launch_afl()") : script.index("# Tests source this file")]
+    assert 'san_env=' + chr(34) + '-u AFL_USE_ASAN -u AFL_USE_UBSAN' + chr(34) in launch
+    assert "exec env $san_env $sec_env $pre_env" in launch
+
+
+def _check_asan_profile_runs_every_instance_on_the_sanitizer_binary():
+    assert _profile_helpers("fuzz_profile", "asan").stdout.strip() == "asan"
+    for index in (0, 1, 2, 3):
+        assert _profile_helpers(f"profile_binary {index} asan").stdout.strip() == "/opt/gnu/patch-2.8.1/bin/patch"
+    assert _profile_helpers("profile_wants_cmplog 1 asan 3").stdout.strip() == "yes"
+    assert _profile_helpers("profile_wants_cmplog 2 asan 3").stdout.strip() == "no"
+    script = (repo_root() / "containers" / "gnu-patch-fuzz.sh").read_text(encoding="utf-8")
+    launch = script[script.index("launch_afl()") : script.index("# Tests source this file")]
+    marker = 'if [ "' + "$" + '{PROFILE:-default}" = asan ]'
+    asan = launch[launch.index(marker) :]
+    asan = asan[: asan.index("fi")]
+    assert 'san_env=""' in asan
+    assert "exec env $san_env $sec_env $pre_env" in launch
+
+
+def _check_cmplog_profile_passes_c_to_every_secondary():
+    assert _profile_helpers("fuzz_profile", "cmplog").stdout.strip() == "cmplog"
+    assert _profile_helpers("profile_binary 0 cmplog").stdout.strip() == "/opt/gnu/patch-2.8.1/bin/patch"
+    assert _profile_helpers("profile_binary 1 cmplog").stdout.strip() == "/opt/gnu/patch-2.8.1-plain/bin/patch"
+    assert _profile_helpers("profile_wants_cmplog 0 cmplog 3").stdout.strip() == "no"
+    for index in (1, 2, 3):
+        assert _profile_helpers(f"profile_wants_cmplog {index} cmplog 3").stdout.strip() == "yes"
+    assert _profile_helpers("profile_wants_cmplog 0 cmplog 0").stdout.strip() == "yes"
+
+
+def _check_plain_profile_runs_main_on_the_plain_binary():
+    assert _profile_helpers("fuzz_profile", "plain").stdout.strip() == "plain"
+    for index in (0, 1, 2):
+        assert _profile_helpers(f"profile_binary {index} plain").stdout.strip() == "/opt/gnu/patch-2.8.1-plain/bin/patch"
+    assert _profile_helpers("profile_wants_cmplog 1 plain 3").stdout.strip() == "yes"
+    assert _profile_helpers("profile_wants_cmplog 2 plain 3").stdout.strip() == "no"
+    script = (repo_root() / "containers" / "gnu-patch-fuzz.sh").read_text(encoding="utf-8")
+    launch = script[script.index("launch_afl()") : script.index("# Tests source this file")]
+    marker = 'if [ "' + "$" + '{PROFILE:-default}" = plain ]'
+    plain = launch[launch.index(marker) :]
+    plain = plain[: plain.index("fi")]
+    assert 'main_env="-u AFL_USE_ASAN -u AFL_USE_UBSAN"' in plain
+    assert "exec env $main_env AFL_DISABLE_TRIM=1" in launch
+
+
+def _check_unknown_profile_exits_2():
+    result = _profile_helpers("fuzz_profile", "fast")
+    assert result.returncode == 2
+    assert result.stderr.strip() == "FUZZ_PROFILE must be asan, cmplog, plain, or unset"
+    script = (repo_root() / "containers" / "gnu-patch-fuzz.sh").read_text(encoding="utf-8")
+    assert 'PROFILE=$(' + "fuzz_profile) || exit 2" in script
+
+
+def _ramdisk(call: str, *args: str) -> subprocess.CompletedProcess:
+    script = repo_root() / "containers" / "gnu-patch-fuzz.sh"
+    env = dict(os.environ, DARKCOMB_FUZZ_FUNCS_ONLY="1", FUZZ_RAMDISK="1")
+    return subprocess.run(
+        ["sh", "-c", f'. "$0"; {call}', str(script), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+
+
+def _check_ramdisk_falls_back_when_shm_is_unavailable(tmp_path: Path):
+    out = tmp_path / "out"
+    queue = out / "afl" / "main" / "queue"
+    queue.mkdir(parents=True)
+    (queue / "id:000000,orig:a").write_bytes(b"seed")
+    # A missing path is unavailable even when the test runs as root, which
+    # can still write a directory whose mode bits deny writes.
+    blocked = tmp_path / "missing-shm"
+    result = _ramdisk('prepare_ramdisk "$1" 2 "$2"', str(out), str(blocked))
+    assert "ramdisk: unavailable, using OUT" in result.stdout
+    assert (out / "afl").is_dir()
+    assert not (out / "afl").is_symlink()
+    assert (out / "afl" / "main" / "queue" / "id:000000,orig:a").read_bytes() == b"seed"
+
+
+def _check_ramdisk_state_is_back_under_out_after_the_piece(tmp_path: Path):
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    out = tmp_path / "out"
+    queue = out / "afl" / "main" / "queue"
+    queue.mkdir(parents=True)
+    (queue / "id:000000,orig:restored").write_bytes(b"restored")
+    prepared = _ramdisk('prepare_ramdisk "$1" 4 "$2"', str(out), str(shm))
+    if "ramdisk: unavailable, using OUT" in prepared.stdout:
+        ram = shm / "darkcomb-afl-4"
+        (out / "afl").rename(ram)
+        (out / "afl").symlink_to(ram)
+    assert (out / "afl").is_symlink()
+    target = Path(os.readlink(out / "afl"))
+    assert target.name == "darkcomb-afl-4"
+    assert (out / "afl" / "main" / "queue" / "id:000000,orig:restored").read_bytes() == b"restored"
+    crashes = out / "afl" / "main" / "crashes"
+    hangs = out / "afl" / "main" / "hangs"
+    crashes.mkdir()
+    hangs.mkdir()
+    (crashes / "id:000001,sig:06").write_bytes(b"crash")
+    (hangs / "id:000002").write_bytes(b"hang")
+    _ramdisk('finish_ramdisk "$1"', str(out))
+    assert (out / "afl").is_dir()
+    assert not (out / "afl").is_symlink()
+    assert (out / "afl" / "main" / "queue" / "id:000000,orig:restored").read_bytes() == b"restored"
+    assert (out / "afl" / "main" / "crashes" / "id:000001,sig:06").read_bytes() == b"crash"
+    assert (out / "afl" / "main" / "hangs" / "id:000002").read_bytes() == b"hang"
+    assert target.is_dir()
+    script = (repo_root() / "containers" / "gnu-patch-fuzz.sh").read_text(encoding="utf-8")
+    assert "trap stop_afl INT TERM" in script
+    finish = script.index('finish_ramdisk "$OUT"')
+    assert finish < script.index('copy_crashes "$OUT"')
+    assert finish < script.index('publish_corpus "$INPUTS" "$OUT/afl" "$OUT/corpus"')
+    assert script.index("trap stop_afl INT TERM") < finish
+
+
+test_unset_profile_keeps_todays_layout = _check_unset_profile_keeps_todays_layout
+test_asan_profile_runs_every_instance_on_the_sanitizer_binary = (
+    _check_asan_profile_runs_every_instance_on_the_sanitizer_binary
+)
+test_cmplog_profile_passes_c_to_every_secondary = _check_cmplog_profile_passes_c_to_every_secondary
+test_plain_profile_runs_main_on_the_plain_binary = _check_plain_profile_runs_main_on_the_plain_binary
+test_unknown_profile_exits_2 = _check_unknown_profile_exits_2
+test_ramdisk_falls_back_when_shm_is_unavailable = _check_ramdisk_falls_back_when_shm_is_unavailable
+test_ramdisk_state_is_back_under_out_after_the_piece = (
+    _check_ramdisk_state_is_back_under_out_after_the_piece
+)

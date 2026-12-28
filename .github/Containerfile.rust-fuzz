@@ -1,0 +1,5 @@
+FROM docker.io/library/rust:slim
+RUN rustup toolchain install nightly --profile minimal && rustup default nightly
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-fuzz --version 0.13.2 --locked

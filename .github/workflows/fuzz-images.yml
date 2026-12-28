@@ -1,0 +1,388 @@
+name: Fuzz images
+
+# Builds the C AFL++ image and the Rust nightly + cargo-fuzz image once and pushes both to GHCR as OCI
+# images (fj-gh-sync #53). Runs only for repos whose repo-index.toml has [github_fuzz] enabled = true.
+# GHCR creates new packages as private; a workflow cannot change that, so make each package public once.
+# No corpus token or other secret is passed to an image build.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "containers/Containerfile*"
+      - "containers/*.sh"
+      - ".download-cache/**"
+      - ".github/workflows/fuzz-images.yml"
+      - ".github/Containerfile.rust-fuzz"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fuzz-images
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      enabled: ${{ steps.index.outputs.enabled }}
+      containerfile: ${{ steps.index.outputs.containerfile }}
+      tool: ${{ steps.index.outputs.tool }}
+      corpus_repo: ${{ steps.index.outputs.corpus_repo }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read repo-index.toml
+        id: index
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re, sys, tomllib
+          if not os.path.exists("repo-index.toml"):
+              print("enabled=false")
+              sys.exit(0)
+          with open("repo-index.toml", "rb") as f:
+              idx = tomllib.load(f)
+          fz = idx.get("github_fuzz")
+          if not isinstance(fz, dict) or fz.get("enabled") is not True:
+              print("enabled=false")
+              sys.exit(0)
+          path = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
+          for key in ("containerfile", "script"):
+              val = fz.get(key)
+              if not isinstance(val, str) or not path.fullmatch(val) or ".." in val.split("/"):
+                  sys.exit(f"repo-index.toml [github_fuzz] {key} must be a plain relative path")
+              print(f"{key}={val}")
+          tool = fz["script"].rsplit("/", 1)[-1].removesuffix(".sh").removesuffix("-fuzz")
+          tool = fz.get("tool", tool.removeprefix("gnu-"))  # targets/<tool>/ in the private corpus (darkcomb #122)
+          if not isinstance(tool, str):
+              sys.exit("repo-index.toml [github_fuzz] tool must be a string")
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tool):
+              sys.exit("repo-index.toml [github_fuzz] script name gives no usable tool folder")
+          print(f"tool={tool}")
+          full = fz.get("full_paths", [])
+          if not isinstance(full, list) or not all(isinstance(p, str) and p and "\n" not in p for p in full):
+              sys.exit("repo-index.toml [github_fuzz] full_paths must be a list of paths")
+          targeted = fz.get("targeted", "")
+          if not isinstance(targeted, str) or "\n" in targeted:
+              sys.exit("repo-index.toml [github_fuzz] targeted must be one line")
+          print(f"full_paths={json.dumps(full)}")
+          print(f"targeted={targeted}")
+          corpus_repo = fz.get("corpus_repo")
+          if corpus_repo is None:
+              corpus_repo = os.environ["GITHUB_REPOSITORY"] + "-corpus"
+          else:
+              owner = os.environ["GITHUB_REPOSITORY"].split("/", 1)[0]
+              if not isinstance(corpus_repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+", corpus_repo):
+                  sys.exit("repo-index.toml [github_fuzz] corpus_repo must be <org>/<name>")
+              if corpus_repo.split("/", 1)[0].lower() != owner.lower() or corpus_repo.split("/", 1)[1] in (".", ".."):
+                  sys.exit("repo-index.toml [github_fuzz] corpus_repo must be in the same org as this repo")
+          print(f"corpus_repo={corpus_repo}")
+          print("enabled=true")
+          PY
+
+  c-image:
+    needs: plan
+    if: ${{ needs.plan.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+      CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
+      HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the private corpus
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          # actions/checkout only writes under GITHUB_WORKSPACE, so clone straight into RUNNER_TEMP.
+          repo="$RUNNER_TEMP/_corpus"
+          rm -rf "$repo"
+          git init -q "$repo"
+          git -C "$repo" remote add origin "${GITHUB_SERVER_URL:-https://github.com}/$CORPUS_REPO"
+          b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
+          echo "::add-mask::$b64"
+          (
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
+            git -C "$repo" fetch -q --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          )
+          git -C "$repo" checkout -q -B main refs/remotes/origin/main
+
+      - name: Use cached outside downloads
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        env:
+          CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
+        run: |
+          set -euo pipefail
+          # darkcomb #137: cached outside downloads for the image builds.
+          # Each tool's targets/<tool>/settings.toml in the private corpus lists its [[downloads]]
+          # (name, version, url, sha256, optional fallback_url). The saved copies are assets of the
+          # "download-cache" release on the private corpus repo. Release assets are not git objects,
+          # so the Forgejo pull mirror on Levo never copies them. Every copy is SHA256-checked here,
+          # and the image checks the same pin again. A saved copy that fails its check fails the job.
+          # Only a missing copy (first run or a version bump) is fetched from the outside site, then saved.
+          # Verified copies go to .download-cache/ in the build context. The token is never printed.
+          mkdir -p .download-cache
+          repo=""
+          for cand in "$RUNNER_TEMP/_corpus"; do
+            if [ -d "$cand/targets" ]; then repo=$cand; break; fi
+          done
+          settings=""
+          if [ -n "$repo" ]; then settings="$repo/targets/${FUZZ_TOOL:-patch}/settings.toml"; fi
+          if [ -z "$settings" ] || [ ! -f "$settings" ]; then
+            echo "download cache: no settings for ${FUZZ_TOOL:-patch}; image builds fetch outside as before"
+            exit 0
+          fi
+          python3 - "$settings" "$GITHUB_WORKSPACE/.download-cache" <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys, tomllib, urllib.error, urllib.parse, urllib.request
+
+          settings, dest = sys.argv[1], sys.argv[2]
+          with open(settings, "rb") as f:
+              downloads = tomllib.load(f).get("downloads", [])
+          if not downloads:
+              print("download cache: no downloads listed in settings; image builds fetch outside as before")
+              sys.exit(0)
+
+          api = os.environ.get("DOWNLOAD_CACHE_API", "https://api.github.com").rstrip("/")
+          uploads = os.environ.get("DOWNLOAD_CACHE_UPLOADS", "https://uploads.github.com").rstrip("/")
+          corpus = os.environ["CORPUS_REPO"]
+          token = os.environ.get("CORPUS_TOKEN", "")
+          tag = "download-cache"
+
+          def request(url, method="GET", data=None, accept="application/vnd.github+json", ctype=None):
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Accept", accept)
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if token:
+                  req.add_header("Authorization", "Bearer " + token)
+              if ctype:
+                  req.add_header("Content-Type", ctype)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def fail(msg):
+              print("download cache: " + msg, file=sys.stderr)
+              sys.exit(1)
+
+          state = {"release": None}
+          status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+          if status == 200:
+              state["release"] = json.loads(body)
+          elif status != 404:
+              fail(f"cannot read the {tag} release (HTTP {status})")
+          assets = {a["name"]: a for a in (state["release"] or {}).get("assets", [])}
+
+          def save(name, path):
+              if state["release"] is None:
+                  payload = json.dumps({"tag_name": tag, "name": "Download cache (darkcomb #137)",
+                                        "body": "Saved copies of outside downloads for fuzz image builds. "
+                                                "Each file is SHA256-checked against targets/<tool>/settings.toml."}).encode()
+                  status, body = request(f"{api}/repos/{corpus}/releases", "POST", payload, ctype="application/json")
+                  if status == 201:
+                      state["release"] = json.loads(body)
+                  else:
+                      status, body = request(f"{api}/repos/{corpus}/releases/tags/{tag}")
+                      if status != 200:
+                          print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+                          return
+                      state["release"] = json.loads(body)
+              with open(path, "rb") as f:
+                  data = f.read()
+              url = f"{uploads}/repos/{corpus}/releases/{state['release']['id']}/assets?name={urllib.parse.quote(name)}"
+              status, _ = request(url, "POST", data, ctype="application/octet-stream")
+              if status == 201:
+                  print(f"download cache: {name}: saved to the {tag} release")
+              elif status == 422:
+                  print(f"download cache: {name}: already saved by another job")
+              else:
+                  print(f"download cache: {name}: not saved (HTTP {status}); the next run fetches it again")
+
+          def fetch_outside(d, path):
+              urls = [d["url"]] + ([d["fallback_url"]] if d.get("fallback_url") else [])
+              for url in urls:
+                  for attempt in range(1, 5):
+                      r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", path, url])
+                      if r.returncode == 0:
+                          return url
+              return None
+
+          hits = fetched = 0
+          for d in downloads:
+              name, want = d["name"], d["sha256"].lower()
+              if "/" in name or name in (".", ".."):
+                  fail(f"bad download name {name!r}")
+              out = os.path.join(dest, name)
+              if name in assets:
+                  status, body = request(f"{api}/repos/{corpus}/releases/assets/{assets[name]['id']}",
+                                         accept="application/octet-stream")
+                  if status != 200:
+                      fail(f"{name}: cannot read the saved copy (HTTP {status})")
+                  with open(out, "wb") as f:
+                      f.write(body)
+                  got = sha256(out)
+                  if got != want:
+                      os.remove(out)
+                      fail(f"{name}: saved copy fails its SHA256 check (got {got}, settings say {want})")
+                  hits += 1
+                  print(f"download cache: {name} ({d.get('version', '?')}): saved copy, SHA256 ok, no outside download")
+                  continue
+              tmp = out + ".part"
+              url = fetch_outside(d, tmp)
+              if url is None:
+                  fail(f"{name}: no saved copy and every outside download failed")
+              got = sha256(tmp)
+              if got != want:
+                  os.remove(tmp)
+                  fail(f"{name}: outside download fails its SHA256 check (got {got}, settings say {want})")
+              shutil.move(tmp, out)
+              fetched += 1
+              print(f"download cache: {name} ({d.get('version', '?')}): no saved copy yet, fetched from {url}, SHA256 ok")
+              save(name, out)
+          print(f"download cache: {hits} from saved copies, {fetched} fetched from outside")
+          PY
+
+      - name: Build and push the OCI image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c"
+          sha_tag="$image:sha-$GITHUB_SHA"
+          main_tag="$image:main"
+          file="$FUZZ_CONTAINERFILE"
+          context="."
+          if command -v docker >/dev/null 2>&1; then
+            engine=docker
+          elif command -v podman >/dev/null 2>&1; then
+            engine=podman
+          else
+            echo "neither docker nor podman is installed on this runner" >&2
+            exit 1
+          fi
+          auth="$RUNNER_TEMP/ghcr-auth"
+          mkdir -p "$auth"
+          chmod 700 "$auth"
+          builder=""
+          cleanup() {
+            if [ -n "$builder" ]; then docker buildx rm "$builder" >/dev/null 2>&1 || true; fi
+            rm -rf "$auth"
+          }
+          trap cleanup EXIT
+          labels=(--label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+                  --label "org.opencontainers.image.revision=$GITHUB_SHA")
+          if [ "$engine" = podman ]; then
+            podman build --format oci "${labels[@]}" -t "$sha_tag" -t "$main_tag" -f "$file" "$context"
+            printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --authfile "$auth/config.json"
+            podman push --format oci --authfile "$auth/config.json" "$sha_tag" "docker://$sha_tag"
+            podman push --format oci --authfile "$auth/config.json" "$sha_tag" "docker://$main_tag"
+          elif command -v skopeo >/dev/null 2>&1; then
+            docker build "${labels[@]}" -t "$sha_tag" -t "$main_tag" -f "$file" "$context"
+            export DOCKER_CONFIG="$auth"
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            skopeo copy --format oci --dest-authfile "$auth/config.json" "docker-daemon:$sha_tag" "docker://$sha_tag"
+            skopeo copy --format oci --dest-authfile "$auth/config.json" "docker-daemon:$sha_tag" "docker://$main_tag"
+          else
+            export DOCKER_CONFIG="$auth"
+            # Build first without registry credentials; the builder pushes OCI images only after a successful build.
+            builder="fuzz-images-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker buildx create --name "$builder" --driver docker-container
+            docker buildx build --builder "$builder" --provenance=false --sbom=false "${labels[@]}" \
+              -t "$sha_tag" -t "$main_tag" --output type=image,oci-mediatypes=true,push=true -f "$file" "$context"
+          fi
+          echo "pushed $sha_tag and $main_tag (OCI, $engine)"
+
+  rust-image:
+    needs: plan
+    if: ${{ needs.plan.outputs.enabled == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and push the OCI image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-rust"
+          sha_tag="$image:sha-$GITHUB_SHA"
+          main_tag="$image:main"
+          file=".github/Containerfile.rust-fuzz"
+          if [ ! -f "$file" ]; then file="github-ci/Containerfile.rust-fuzz"; fi
+          test -f "$file"
+          # An empty build context: the Rust image copies no files.
+          context="$RUNNER_TEMP/rust-image-context"
+          mkdir -p "$context"
+          if command -v docker >/dev/null 2>&1; then
+            engine=docker
+          elif command -v podman >/dev/null 2>&1; then
+            engine=podman
+          else
+            echo "neither docker nor podman is installed on this runner" >&2
+            exit 1
+          fi
+          auth="$RUNNER_TEMP/ghcr-auth"
+          mkdir -p "$auth"
+          chmod 700 "$auth"
+          builder=""
+          cleanup() {
+            if [ -n "$builder" ]; then docker buildx rm "$builder" >/dev/null 2>&1 || true; fi
+            rm -rf "$auth"
+          }
+          trap cleanup EXIT
+          labels=(--label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+                  --label "org.opencontainers.image.revision=$GITHUB_SHA")
+          if [ "$engine" = podman ]; then
+            podman build --format oci "${labels[@]}" -t "$sha_tag" -t "$main_tag" -f "$file" "$context"
+            printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --authfile "$auth/config.json"
+            podman push --format oci --authfile "$auth/config.json" "$sha_tag" "docker://$sha_tag"
+            podman push --format oci --authfile "$auth/config.json" "$sha_tag" "docker://$main_tag"
+          elif command -v skopeo >/dev/null 2>&1; then
+            docker build "${labels[@]}" -t "$sha_tag" -t "$main_tag" -f "$file" "$context"
+            export DOCKER_CONFIG="$auth"
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            skopeo copy --format oci --dest-authfile "$auth/config.json" "docker-daemon:$sha_tag" "docker://$sha_tag"
+            skopeo copy --format oci --dest-authfile "$auth/config.json" "docker-daemon:$sha_tag" "docker://$main_tag"
+          else
+            export DOCKER_CONFIG="$auth"
+            # Build first without registry credentials; the builder pushes OCI images only after a successful build.
+            builder="fuzz-images-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker buildx create --name "$builder" --driver docker-container
+            docker buildx build --builder "$builder" --provenance=false --sbom=false "${labels[@]}" \
+              -t "$sha_tag" -t "$main_tag" --output type=image,oci-mediatypes=true,push=true -f "$file" "$context"
+          fi
+          echo "pushed $sha_tag and $main_tag (OCI, $engine)"

@@ -183,26 +183,45 @@ class MemoryWatch:
     plus this watchdog on the replay process and its children.
     """
 
-    def __init__(self, proc: subprocess.Popen, memory_mb: int | None):
+    def __init__(
+        self,
+        proc: subprocess.Popen,
+        memory_mb: int | None,
+        *,
+        rss_kb: Callable[[int], int] | None = None,
+        threaded: bool = True,
+    ):
         self.proc = proc
         self.limit_kb = memory_mb * 1024 if memory_mb else 0
         self.exceeded = False
+        self._rss_kb = rss_kb or _tree_rss_kb
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        if self.limit_kb:
+        if self.limit_kb and threaded:
             self._thread = threading.Thread(target=self._watch, daemon=True)
             self._thread.start()
 
+    def sample(self) -> bool:
+        """Check resident memory once. Kill the replay when it is over the limit.
+
+        Returns True when watching is finished: the replay exited, or it went
+        over the limit and was killed. Tests call this directly, so they need
+        no polling thread and no real-time wait.
+        """
+        if self.proc.poll() is not None:
+            return True
+        if self._rss_kb(self.proc.pid) > self.limit_kb:
+            self.exceeded = True
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            return True
+        return False
+
     def _watch(self) -> None:
         while not self._stop.wait(_RSS_POLL):
-            if self.proc.poll() is not None:
-                return
-            if _tree_rss_kb(self.proc.pid) > self.limit_kb:
-                self.exceeded = True
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            if self.sample():
                 return
 
     def close(self) -> None:
@@ -262,13 +281,28 @@ def command_line(args: tuple[str, ...]) -> str:
     return " ".join(words) + " < repro"
 
 
+def _communicate(
+    proc: subprocess.Popen, data: bytes, timeout: float
+) -> tuple[bytes | None, bytes | None]:
+    """Wait for one replay to finish, up to timeout seconds."""
+    return proc.communicate(data, timeout=timeout)
+
+
 def binary_runner(
     binary: str,
     timeout: float,
     default_args: tuple[str, ...] = ("-p0",),
     memory_mb: int | None = None,
+    *,
+    wait: Callable[..., tuple[bytes | None, bytes | None]] | None = None,
+    watch_factory: Callable[..., MemoryWatch] | None = None,
 ) -> Runner:
-    """Run the sanitizer build of the tool on each input, fed on stdin."""
+    """Run the sanitizer build of the tool on each input, fed on stdin.
+
+    wait replaces proc.communicate and watch_factory replaces MemoryWatch,
+    so a test can drive the replay timeout and the memory watchdog itself
+    instead of waiting on real time.
+    """
     binary = str(Path(binary).expanduser().resolve())  # runs with cwd in a temp dir
 
     def run(data: bytes, args: tuple[str, ...]) -> Replay:
@@ -294,10 +328,10 @@ def binary_runner(
                 env=env,
                 start_new_session=True,
             )
-            watch = MemoryWatch(proc, memory_mb)
+            watch = (watch_factory or MemoryWatch)(proc, memory_mb)
             timed_out = False
             try:
-                _, err = proc.communicate(data, timeout=timeout)
+                _, err = (wait or _communicate)(proc, data, timeout)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 _, err = proc.communicate()
@@ -805,7 +839,8 @@ def merge_shards(corpus: Path, tool: str) -> dict[str, int]:
     return counts
 
 
-def run_sanitize(args) -> int:
+def run_sanitize(args, run: Runner | None = None) -> int:
+    """Run one sanitize command. run replaces the binary replay, for tests."""
     require_actions("crashes-sanitize")
     corpus = Path(args.corpus).expanduser()
     tool = memory.check_tool(args.tool)
@@ -824,7 +859,8 @@ def run_sanitize(args) -> int:
         raise SystemExit("--batch-size must be 1 or more")
     if memory_mb is not None and memory_mb < 1:
         raise SystemExit("--memory-mb must be 1 or more")
-    run = binary_runner(args.binary, args.timeout, memory_mb=memory_mb)
+    if run is None:
+        run = binary_runner(args.binary, args.timeout, memory_mb=memory_mb)
     counts = triage_shard(
         corpus,
         tool,

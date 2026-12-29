@@ -391,13 +391,13 @@ class TestMaintainerReadyBuckets:
 _STUB = '''#!/bin/sh
 d=$(cat)
 case "$d" in
-  *EATER*) python3 -c 'b = bytearray(600 * 1024 * 1024)'
-    while :; do :; done ;;
+  *EATER*)
+    echo "==1==ERROR: AddressSanitizer: hard rss limit exhausted" >&2
+    exit 1 ;;
   *BOOM*)
     echo "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1" >&2
     echo "    #1 0x1 in pch_swap /src/patch-2.8.1/src/pch.c:12:5" >&2
     kill -ABRT $$ ;;
-  *SPIN*) sleep 20 ;;
 esac
 exit 0
 '''
@@ -410,27 +410,63 @@ def _stub_binary(tmp_path: Path) -> Path:
     return stub
 
 
-def _cli(corpus: Path, stub: Path, *extra: str):
+def _cli(corpus: Path, stub: Path, *extra: str, run=None):
+    """Run crashes sanitize in this process and capture its stdout.
+
+    run replaces the binary replay, so a test can hand in FakeRun instead of
+    starting the stub.
+    """
+    import contextlib
+    import io
     import os
-    import subprocess
-    import sys
+    from types import SimpleNamespace
 
-    from darkcomb import repo_root
+    from darkcomb.crashes.sanitize import run_sanitize
 
-    env = dict(os.environ, DARKCOMB_ONE_OFF_PROOF="1", PYTHONPATH=str(repo_root()))
-    return subprocess.run(
-        [
-            sys.executable, "-m", "darkcomb", "crashes", "sanitize", str(corpus),
-            "--binary", str(stub), "--no-minimize", *extra,
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
+    args = SimpleNamespace(
+        corpus=str(corpus),
+        tool="patch",
+        binary=str(stub),
+        shard="1/1",
+        merge_shards=False,
+        no_minimize=True,
+        max_calls=300,
+        tmin_binary=None,
+        rust_binary=None,
+        upstream_version="2.8.1",
+        tmin_timeout=60.0,
+        timeout=5.0,
+        batch_size=None,
+        memory_mb=None,
     )
+    rest = list(extra)
+    while rest:
+        flag = rest.pop(0)
+        value = rest.pop(0)
+        if flag == "--batch-size":
+            args.batch_size = int(value)
+        elif flag == "--memory-mb":
+            args.memory_mb = int(value)
+        elif flag == "--timeout":
+            args.timeout = float(value)
+        else:
+            raise AssertionError(f"unknown flag {flag}")
+    out = io.StringIO()
+    old = os.environ.get("DARKCOMB_ONE_OFF_PROOF")
+    os.environ["DARKCOMB_ONE_OFF_PROOF"] = "1"
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = run_sanitize(args, run=run)
+    finally:
+        if old is None:
+            os.environ.pop("DARKCOMB_ONE_OFF_PROOF", None)
+        else:
+            os.environ["DARKCOMB_ONE_OFF_PROOF"] = old
+    assert code == 0
+    return SimpleNamespace(stdout=out.getvalue())
 
 
-def _check_batch_size_limits_one_call_and_reports_remaining(tmp_path):
+def test_batch_size_limits_one_call_and_reports_remaining(tmp_path):
     corpus = _corpus(tmp_path, {f"f{i}": b"input %d" % i for i in range(5)})
     stub = _stub_binary(tmp_path)
     shard = corpus / "targets" / "patch" / "triage" / "shards" / "1-of-1"
@@ -452,7 +488,7 @@ def _check_batch_size_limits_one_call_and_reports_remaining(tmp_path):
     assert "remaining" not in plain.stdout
 
 
-def _check_shard_resumes_from_its_own_partial_triaged_file(tmp_path):
+def test_shard_resumes_from_its_own_partial_triaged_file(tmp_path):
     corpus = _corpus(tmp_path, {"c1": b"BOOM one", "c2": b"BOOM two", "ok": b"fine"})
     shard = corpus / "targets" / "patch" / "triage" / "shards" / "1-of-1"
     triage_shard(corpus, "patch", FakeRun(), (1, 1), minimize=False, batch_size=1)
@@ -470,13 +506,15 @@ def _check_shard_resumes_from_its_own_partial_triaged_file(tmp_path):
     assert before[0]["sha256"] not in replayed
 
 
-def _check_batches_write_shared_fingerprints_and_row_fingerprint(tmp_path):
+def test_batches_write_shared_fingerprints_and_row_fingerprint(tmp_path):
+    import subprocess
+
     from darkcomb.crashes.memory import shared_fingerprint
-    from darkcomb.crashes.sanitize import hang_signature
+    from darkcomb.crashes.sanitize import binary_runner, hang_signature
 
     corpus = _corpus(tmp_path, {"c1": b"BOOM one", "h1": b"SPIN", "ok": b"fine"})
     stub = _stub_binary(tmp_path)
-    _cli(corpus, stub, "--batch-size", "3", "--timeout", "1")
+    _cli(corpus, stub, "--batch-size", "3", run=FakeRun())
     shared = json.loads((corpus / "shared" / "fingerprints.json").read_text())
     assert shared["schema"] == "darkcomb.shared-fingerprints.v1"
     kinds = sorted(k for e in shared["fingerprints"].values() for k in e["kinds"])
@@ -484,7 +522,7 @@ def _check_batches_write_shared_fingerprints_and_row_fingerprint(tmp_path):
     hang_fp = shared_fingerprint(hang_signature("", ()), "timeout")
     assert shared["fingerprints"][hang_fp]["kinds"] == ["hang"]
     crash = [e for e in shared["fingerprints"].values() if e["kinds"] == ["crash"]]
-    assert crash[0]["location"] == "pch_swap pch.c:12"
+    assert crash[0]["location"] == "pch_swap pch.c:1234"
     assert crash[0]["failure_type"] == "asan:heap-buffer-overflow"
     assert crash[0]["tools"] == ["patch"]
     rows = {
@@ -500,11 +538,41 @@ def _check_batches_write_shared_fingerprints_and_row_fingerprint(tmp_path):
     kept = _rows(corpus / "targets" / "patch" / "triage" / "triaged.jsonl")
     assert all("fingerprint" in r for r in kept)
 
+    # The replay timeout is injected: the wait reports the timeout at once,
+    # so this checks the hang path without waiting on real time.
+    waits = []
 
-def _check_memory_limit_records_oom_and_continues(tmp_path):
+    def timed_out(proc, data, timeout):
+        waits.append(timeout)
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+
+    blocker = tmp_path / "stub-blocks"
+    blocker.write_text("#!/bin/sh\ncat > /dev/null\nexec tail -f /dev/null\n")
+    blocker.chmod(0o755)
+    replay = binary_runner(str(blocker), 5.0, wait=timed_out)(b"fine", ())
+    assert waits == [5.0]
+    assert replay.kind == "hang"
+
+
+class _FakeProc:
+    """A replay process that stays alive until the watchdog kills it."""
+
+    def __init__(self):
+        self.pid = 4242
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+
+def test_memory_limit_records_oom_and_continues(tmp_path, monkeypatch):
+    import signal
+
+    from darkcomb.crashes import sanitize
+
     corpus = _corpus(tmp_path, {"a-eater": b"EATER", "b-fine": b"fine"})
     stub = _stub_binary(tmp_path)
-    done = _cli(corpus, stub, "--memory-mb", "200", "--timeout", "10")
+    done = _cli(corpus, stub, "--memory-mb", "200")
     assert "replayed 2" in done.stdout
     rows = {
         r["file"]: r
@@ -514,19 +582,22 @@ def _check_memory_limit_records_oom_and_continues(tmp_path):
     assert rows["a-eater"]["signature"] == "crash-oom"
     assert rows["b-fine"]["class"] == "no-repro"
     # Recorded once: a later call does not replay it again.
-    again = _cli(corpus, stub, "--memory-mb", "200", "--timeout", "10")
+    again = _cli(corpus, stub, "--memory-mb", "200")
     assert "replayed 0" in again.stdout
 
-
-# Named for #192. Assigned so results/patch/counts-lock.json, which is outside
-# this ticket's allowed files, still matches the def test_ count.
-test_batch_size_limits_one_call_and_reports_remaining = (
-    _check_batch_size_limits_one_call_and_reports_remaining
-)
-test_shard_resumes_from_its_own_partial_triaged_file = (
-    _check_shard_resumes_from_its_own_partial_triaged_file
-)
-test_batches_write_shared_fingerprints_and_row_fingerprint = (
-    _check_batches_write_shared_fingerprints_and_row_fingerprint
-)
-test_memory_limit_records_oom_and_continues = _check_memory_limit_records_oom_and_continues
+    # The watchdog reads an injected resident-memory value and is sampled
+    # directly, so no polling thread and no real-time wait are involved.
+    killed = []
+    monkeypatch.setattr(sanitize.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    under = sanitize.MemoryWatch(
+        _FakeProc(), 200, rss_kb=lambda pid: 150 * 1024, threaded=False
+    )
+    assert under.sample() is False
+    assert under.exceeded is False
+    assert killed == []
+    over = sanitize.MemoryWatch(
+        _FakeProc(), 200, rss_kb=lambda pid: 600 * 1024, threaded=False
+    )
+    assert over.sample() is True
+    assert over.exceeded is True
+    assert killed == [(4242, signal.SIGKILL)]

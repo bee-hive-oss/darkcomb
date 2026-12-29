@@ -39,6 +39,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -73,11 +74,12 @@ _BARE_FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+\(([^)+]+)\+(0x[0-9a-f]+)\)"
 class Replay(NamedTuple):
     """One replay: its class, bucket signature, frames and raw sanitizer output."""
 
-    kind: str  # "crash", "hang" or "no-repro"
+    kind: str  # "crash", "hang", "no-repro" or "oom"
     signature: str  # bucket folder name, "" for no-repro
     bug_class: str
     frames: tuple[str, ...]
     output: str
+    location: str = ""  # crash location from classify, for the shared fingerprint
 
 
 Runner = Callable[[bytes, tuple[str, ...]], Replay]
@@ -129,6 +131,97 @@ def slug(text: str) -> str:
     return out[:120] or "unknown"
 
 
+OOM_SIGNATURE = "crash-oom"
+OOM_TEXT = "hard rss limit exhausted"
+_RSS_POLL = 0.05
+
+
+def oom_replay(output: str = "") -> Replay:
+    """An input that went over the --memory-mb limit."""
+    return Replay("oom", OOM_SIGNATURE, "oom", (), output, "oom")
+
+
+def _tree_rss_kb(root: int) -> int:
+    """Resident memory of root and all its descendants, in KiB."""
+    children: dict[int, list[int]] = {}
+    rss: dict[int, int] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/status", encoding="ascii", errors="replace") as fh:
+                ppid = 0
+                kb = 0
+                for line in fh:
+                    if line.startswith("PPid:"):
+                        ppid = int(line.split()[1])
+                    elif line.startswith("VmRSS:"):
+                        kb = int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        pid = int(entry)
+        children.setdefault(ppid, []).append(pid)
+        rss[pid] = kb
+    total = 0
+    stack = [root]
+    while stack:
+        pid = stack.pop()
+        total += rss.get(pid, 0)
+        stack.extend(children.get(pid, ()))
+    return total
+
+
+class MemoryWatch:
+    """Kill a replay's process group when its resident memory passes a limit.
+
+    The sanitizer builds are ASan builds, and ASan reserves terabytes of shadow
+    address space at startup, so an address-space limit (ulimit -v, RLIMIT_AS
+    or RLIMIT_DATA) makes every ASan replay abort before it reads the input.
+    Resident memory is what runs a runner out of memory, so the limit is
+    enforced on resident memory instead: ASan's own hard_rss_limit_mb (passed
+    in ASAN_OPTIONS, which also reaches a binary started through docker exec)
+    plus this watchdog on the replay process and its children.
+    """
+
+    def __init__(self, proc: subprocess.Popen, memory_mb: int | None):
+        self.proc = proc
+        self.limit_kb = memory_mb * 1024 if memory_mb else 0
+        self.exceeded = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if self.limit_kb:
+            self._thread = threading.Thread(target=self._watch, daemon=True)
+            self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(_RSS_POLL):
+            if self.proc.poll() is not None:
+                return
+            if _tree_rss_kb(self.proc.pid) > self.limit_kb:
+                self.exceeded = True
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                return
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+def memory_env(env: dict[str, str], memory_mb: int | None) -> dict[str, str]:
+    """ASAN_OPTIONS with ASan's resident memory limit set."""
+    if not memory_mb:
+        return env
+    opts = env.get("ASAN_OPTIONS", "")
+    parts = [p for p in opts.split(":") if p and not p.startswith("hard_rss_limit_mb=")]
+    parts.append(f"hard_rss_limit_mb={memory_mb}")
+    env["ASAN_OPTIONS"] = ":".join(parts)
+    return env
+
+
 def classify_replay(returncode: int, output: str, timed_out: bool) -> Replay:
     """Turn one replay result into a crash, hang or no-repro."""
     found = classify(returncode, output, timed_out)
@@ -141,7 +234,7 @@ def classify_replay(returncode: int, output: str, timed_out: bool) -> Replay:
     if not frames and found.location:
         frames = (found.location,)
     sig = "crash-" + bug + ("-" + slug("_".join(frames)) if frames else "")
-    return Replay("crash", sig, found.failure_type, frames, output)
+    return Replay("crash", sig, found.failure_type, frames, output, found.location or "")
 
 
 def hang_signature(output: str, args: tuple[str, ...]) -> str:
@@ -170,7 +263,10 @@ def command_line(args: tuple[str, ...]) -> str:
 
 
 def binary_runner(
-    binary: str, timeout: float, default_args: tuple[str, ...] = ("-p0",)
+    binary: str,
+    timeout: float,
+    default_args: tuple[str, ...] = ("-p0",),
+    memory_mb: int | None = None,
 ) -> Runner:
     """Run the sanitizer build of the tool on each input, fed on stdin."""
     binary = str(Path(binary).expanduser().resolve())  # runs with cwd in a temp dir
@@ -188,6 +284,7 @@ def binary_runner(
             env = dict(os.environ)
             env["ASAN_OPTIONS"] = "abort_on_error=1:detect_leaks=0:symbolize=1"
             env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1:symbolize=1"
+            env = memory_env(env, memory_mb)
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
@@ -197,6 +294,7 @@ def binary_runner(
                 env=env,
                 start_new_session=True,
             )
+            watch = MemoryWatch(proc, memory_mb)
             timed_out = False
             try:
                 _, err = proc.communicate(data, timeout=timeout)
@@ -204,7 +302,11 @@ def binary_runner(
                 os.killpg(proc.pid, signal.SIGKILL)
                 _, err = proc.communicate()
                 timed_out = True
+            finally:
+                watch.close()
         text = (err or b"")[:MAX_INPUT].decode("utf-8", "replace")
+        if memory_mb and not timed_out and (watch.exceeded or OOM_TEXT in text):
+            return oom_replay(text)
         return classify_replay(proc.returncode, text, timed_out)
 
     return run
@@ -397,7 +499,12 @@ def afl_tmin(
 
 
 def rust_replay(
-    rust_binary: str | None, data: bytes, args: tuple[str, ...], timeout: float, kind: str
+    rust_binary: str | None,
+    data: bytes,
+    args: tuple[str, ...],
+    timeout: float,
+    kind: str,
+    memory_mb: int | None = None,
 ) -> tuple[bool | None, str | None]:
     """Replay on a debug Rust build: (reproduces, trace) or (None, None)."""
     if not rust_binary:
@@ -413,10 +520,12 @@ def rust_replay(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=work,
+                env=memory_env(dict(os.environ), memory_mb),
                 start_new_session=True,
             )
         except OSError as exc:
             return False, f"rust binary failed to start: {exc}\n"
+        watch = MemoryWatch(proc, memory_mb)
         timed_out = False
         try:
             out, err = proc.communicate(data, timeout=timeout)
@@ -424,6 +533,11 @@ def rust_replay(
             os.killpg(proc.pid, signal.SIGKILL)
             out, err = proc.communicate()
             timed_out = True
+        finally:
+            watch.close()
+        rust_err = (err or b"").decode("utf-8", "replace")
+        if memory_mb and (watch.exceeded or OOM_TEXT in rust_err):
+            return False, "out of memory: went over the --memory-mb limit\n"
     text = ((err or b"") + (out or b""))[:MAX_INPUT].decode("utf-8", "replace")
     if timed_out:
         return kind == "hang", "timeout\n" + text
@@ -433,6 +547,34 @@ def rust_replay(
     if kind == "hang":
         return False, text
     return crashed, text
+
+
+def row_fingerprint(result: Replay, signature: str) -> str | None:
+    """Shared fingerprint of a crash, hang or oom row; None for no-repro."""
+    if result.kind == "crash":
+        location = result.location or (result.frames[0] if result.frames else "no-frame")
+        return memory.shared_fingerprint(location.replace("\n", " "), result.bug_class)
+    if result.kind == "hang":
+        return memory.shared_fingerprint(signature, "timeout")
+    if result.kind == "oom":
+        return memory.shared_fingerprint("oom", "oom")
+    return None
+
+
+def record_shared(corpus: Path, tool: str, notes: list[tuple[str, str, str]]) -> None:
+    """Fold (fingerprint, kind, location, failure_type) notes into shared/fingerprints.json."""
+    if not notes:
+        return
+    shared = memory.load_shared(corpus)
+    for fp, kind, location, failure_type in notes:
+        memory._note(
+            shared, fp, tool, kind, {"location": location, "failure_type": failure_type}
+        )
+    path = corpus / memory.SHARED_INDEX
+    refuse_inside_repo(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shared["fingerprints"] = dict(sorted(shared["fingerprints"].items()))
+    path.write_text(json.dumps(shared, indent=2) + "\n", encoding="utf-8")
 
 
 def triage_shard(
@@ -448,8 +590,17 @@ def triage_shard(
     upstream_version: str = DEFAULT_UPSTREAM_VERSION,
     tmin_timeout: float = DEFAULT_TMIN_TIMEOUT,
     timeout: float = DEFAULT_TIMEOUT,
+    batch_size: int | None = None,
+    memory_mb: int | None = None,
 ) -> dict[str, int]:
-    """Replay this shard's new inputs and write only this shard's files."""
+    """Replay this shard's new inputs and write only this shard's files.
+
+    Inputs already listed in the merged triaged.jsonl or in this shard's own
+    triaged.jsonl are skipped, so a shard continues from its earlier partial
+    output. With batch_size, at most that many new inputs are replayed and
+    counts["remaining"] says how many new inputs of this shard are left.
+    Inputs are read one at a time, never all at once.
+    """
     n, m = shard
     root = tool_root(corpus, tool)
     triage_dir = root / "triage"
@@ -457,9 +608,9 @@ def triage_shard(
     done = load_triaged(triage_dir / "triaged.jsonl")
     known = load_known(root / "known.toml")
     out = triage_dir / "shards" / f"{n}-of-{m}"
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
+    shard_file = out / "triaged.jsonl"
+    earlier = load_triaged(shard_file)
     counts = {
         "inputs": 0,
         "in_shard": 0,
@@ -471,7 +622,10 @@ def triage_shard(
         "known": 0,
         "buckets": 0,
     }
+    if batch_size is not None:
+        counts["remaining"] = 0
     rows: list[dict[str, Any]] = []
+    notes: list[tuple[str, str, str, str]] = []
     best: dict[str, tuple[bytes, Replay, str, tuple[str, ...]]] = {}
     seen: set[str] = set()
     for name, path in list_inputs(corpus, tool):
@@ -479,11 +633,17 @@ def triage_shard(
         digest = hashlib.sha256(data).hexdigest()
         counts["inputs"] += 1
         if shard_of(digest, m) != n or digest in seen:
+            del data
             continue
         seen.add(digest)
         counts["in_shard"] += 1
         if digest in done:
             counts["already_triaged"] += 1
+            continue
+        if digest in earlier:
+            continue
+        if batch_size is not None and counts["replayed"] >= batch_size:
+            counts["remaining"] += 1
             continue
         args = read_args(path.with_name(path.name + ".argv"))
         result = run(data, args)
@@ -493,21 +653,33 @@ def triage_shard(
             signature = hang_signature(result.output, args)
             result = result._replace(signature=signature, frames=top_frames(result.output))
         known_hit = is_known(known, name, digest, signature)
+        fp = row_fingerprint(result, signature)
+        if result.kind == "oom":
+            row_class = "crash:oom"
+        elif result.kind == "crash":
+            row_class = f"crash:{result.signature}"
+        else:
+            row_class = result.kind
         rows.append(
             {
                 "schema": SCHEMA,
                 "sha256": digest,
                 "file": name,
-                "class": (
-                    f"crash:{result.signature}"
-                    if result.kind == "crash"
-                    else result.kind
-                ),
+                "class": row_class,
                 "signature": signature,
                 "known": known_hit,
+                "fingerprint": fp,
             }
         )
-        if result.kind == "crash":
+        if fp is not None:
+            if result.kind == "crash":
+                location = result.location or (result.frames[0] if result.frames else "no-frame")
+                notes.append((fp, "crash", location.replace("\n", " "), result.bug_class))
+            elif result.kind == "hang":
+                notes.append((fp, "hang", signature, "timeout"))
+            else:
+                notes.append((fp, "crash", "oom", "oom"))
+        if result.kind in ("crash", "oom"):
             counts["crash"] += 1
         elif result.kind == "hang":
             counts["hang"] += 1
@@ -515,11 +687,14 @@ def triage_shard(
             counts["no_repro"] += 1
         if known_hit:
             counts["known"] += 1
-        if result.kind in ("crash", "hang") and not known_hit:
+        if result.kind in ("crash", "hang", "oom") and not known_hit:
             prev = best.get(signature)
             if prev is None or len(data) < len(prev[0]):
                 best[signature] = (data, result, digest, args)
     for signature, (data, result, digest, args) in sorted(best.items()):
+        if (triage_dir / signature).is_dir() or (out / signature).is_dir():
+            # A bucket already exists here or in this shard's folder: do not minimize again.
+            continue
         existing = triage_dir / signature / "repro"
         small, final, minimizer = data, result, "none"
         if minimize:
@@ -554,7 +729,9 @@ def triage_shard(
                         small, final = candidate, check._replace(signature=signature)
         if existing.is_file() and existing.stat().st_size <= len(small):
             continue
-        rust_ok, rust_text = rust_replay(rust_binary, small, args, timeout, result.kind)
+        rust_ok, rust_text = rust_replay(
+            rust_binary, small, args, timeout, result.kind, memory_mb=memory_mb
+        )
         bucket = out / signature
         bucket.mkdir(parents=True, exist_ok=True)
         (bucket / "repro").write_bytes(small)
@@ -582,7 +759,10 @@ def triage_shard(
             json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         counts["buckets"] += 1
-    (out / "triaged.jsonl").write_text(dump_rows(rows), encoding="utf-8")
+    if rows or not shard_file.exists():
+        with shard_file.open("a", encoding="utf-8") as fh:
+            fh.write(dump_rows(rows))
+    record_shared(corpus, tool, notes)
     return counts
 
 
@@ -638,7 +818,13 @@ def run_sanitize(args) -> int:
     shard = parse_shard(args.shard)
     if not args.binary or not Path(args.binary).is_file():
         raise SystemExit(f"sanitizer binary not found: {args.binary}")
-    run = binary_runner(args.binary, args.timeout)
+    batch_size = getattr(args, "batch_size", None)
+    memory_mb = getattr(args, "memory_mb", None)
+    if batch_size is not None and batch_size < 1:
+        raise SystemExit("--batch-size must be 1 or more")
+    if memory_mb is not None and memory_mb < 1:
+        raise SystemExit("--memory-mb must be 1 or more")
+    run = binary_runner(args.binary, args.timeout, memory_mb=memory_mb)
     counts = triage_shard(
         corpus,
         tool,
@@ -651,6 +837,8 @@ def run_sanitize(args) -> int:
         upstream_version=args.upstream_version,
         tmin_timeout=args.tmin_timeout,
         timeout=args.timeout,
+        batch_size=batch_size,
+        memory_mb=memory_mb,
     )
     print(
         f"triage shard {shard[0]}/{shard[1]}: "

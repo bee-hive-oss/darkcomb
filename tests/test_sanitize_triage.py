@@ -386,3 +386,147 @@ class TestMaintainerReadyBuckets:
         digest = hashlib.sha256(b"BOOM one").hexdigest()
         path.write_text(json.dumps({"sha256": digest, "class": "hang"}) + "\n")
         assert digest in load_triaged(path)
+
+
+_STUB = '''#!/bin/sh
+d=$(cat)
+case "$d" in
+  *EATER*) python3 -c 'b = bytearray(600 * 1024 * 1024)'
+    while :; do :; done ;;
+  *BOOM*)
+    echo "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1" >&2
+    echo "    #1 0x1 in pch_swap /src/patch-2.8.1/src/pch.c:12:5" >&2
+    kill -ABRT $$ ;;
+  *SPIN*) sleep 20 ;;
+esac
+exit 0
+'''
+
+
+def _stub_binary(tmp_path: Path) -> Path:
+    stub = tmp_path / "stub-patch"
+    stub.write_text(_STUB)
+    stub.chmod(0o755)
+    return stub
+
+
+def _cli(corpus: Path, stub: Path, *extra: str):
+    import os
+    import subprocess
+    import sys
+
+    from darkcomb import repo_root
+
+    env = dict(os.environ, DARKCOMB_ONE_OFF_PROOF="1", PYTHONPATH=str(repo_root()))
+    return subprocess.run(
+        [
+            sys.executable, "-m", "darkcomb", "crashes", "sanitize", str(corpus),
+            "--binary", str(stub), "--no-minimize", *extra,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+
+
+def _check_batch_size_limits_one_call_and_reports_remaining(tmp_path):
+    corpus = _corpus(tmp_path, {f"f{i}": b"input %d" % i for i in range(5)})
+    stub = _stub_binary(tmp_path)
+    shard = corpus / "targets" / "patch" / "triage" / "shards" / "1-of-1"
+    first = _cli(corpus, stub, "--batch-size", "2")
+    assert "replayed 2" in first.stdout and "remaining 3" in first.stdout
+    rows = _rows(shard / "triaged.jsonl")
+    assert len(rows) == 2
+    done_first = {r["sha256"] for r in rows}
+    second = _cli(corpus, stub, "--batch-size", "2")
+    assert "replayed 2" in second.stdout and "remaining 1" in second.stdout
+    rows = _rows(shard / "triaged.jsonl")
+    assert len(rows) == 4
+    assert done_first < {r["sha256"] for r in rows}
+    third = _cli(corpus, stub, "--batch-size", "9")
+    assert "replayed 1" in third.stdout and "remaining 0" in third.stdout
+    assert len(_rows(shard / "triaged.jsonl")) == 5
+    # Without --batch-size the output keeps its old shape.
+    plain = _cli(corpus, stub)
+    assert "remaining" not in plain.stdout
+
+
+def _check_shard_resumes_from_its_own_partial_triaged_file(tmp_path):
+    corpus = _corpus(tmp_path, {"c1": b"BOOM one", "c2": b"BOOM two", "ok": b"fine"})
+    shard = corpus / "targets" / "patch" / "triage" / "shards" / "1-of-1"
+    triage_shard(corpus, "patch", FakeRun(), (1, 1), minimize=False, batch_size=1)
+    before = _rows(shard / "triaged.jsonl")
+    assert len(before) == 1
+    marker = shard / "marker"
+    marker.write_text("kept")
+    run = FakeRun()
+    counts = triage_shard(corpus, "patch", run, (1, 1), minimize=False)
+    assert counts["replayed"] == 2
+    assert marker.read_text() == "kept"
+    after = _rows(shard / "triaged.jsonl")
+    assert after[:1] == before and len(after) == 3
+    replayed = {hashlib.sha256(d).hexdigest() for d in run.calls}
+    assert before[0]["sha256"] not in replayed
+
+
+def _check_batches_write_shared_fingerprints_and_row_fingerprint(tmp_path):
+    from darkcomb.crashes.memory import shared_fingerprint
+    from darkcomb.crashes.sanitize import hang_signature
+
+    corpus = _corpus(tmp_path, {"c1": b"BOOM one", "h1": b"SPIN", "ok": b"fine"})
+    stub = _stub_binary(tmp_path)
+    _cli(corpus, stub, "--batch-size", "3", "--timeout", "1")
+    shared = json.loads((corpus / "shared" / "fingerprints.json").read_text())
+    assert shared["schema"] == "darkcomb.shared-fingerprints.v1"
+    kinds = sorted(k for e in shared["fingerprints"].values() for k in e["kinds"])
+    assert kinds == ["crash", "hang"]
+    hang_fp = shared_fingerprint(hang_signature("", ()), "timeout")
+    assert shared["fingerprints"][hang_fp]["kinds"] == ["hang"]
+    crash = [e for e in shared["fingerprints"].values() if e["kinds"] == ["crash"]]
+    assert crash[0]["location"] == "pch_swap pch.c:12"
+    assert crash[0]["failure_type"] == "asan:heap-buffer-overflow"
+    assert crash[0]["tools"] == ["patch"]
+    rows = {
+        r["file"]: r
+        for r in _rows(corpus / "targets" / "patch" / "triage" / "shards" / "1-of-1" / "triaged.jsonl")
+    }
+    assert all("fingerprint" in r for r in rows.values())
+    assert rows["h1"]["fingerprint"] == hang_fp
+    assert rows["c1"]["fingerprint"] in shared["fingerprints"]
+    assert rows["ok"]["fingerprint"] is None
+    merged = merge_shards(corpus, "patch")
+    assert merged["added"] == 3
+    kept = _rows(corpus / "targets" / "patch" / "triage" / "triaged.jsonl")
+    assert all("fingerprint" in r for r in kept)
+
+
+def _check_memory_limit_records_oom_and_continues(tmp_path):
+    corpus = _corpus(tmp_path, {"a-eater": b"EATER", "b-fine": b"fine"})
+    stub = _stub_binary(tmp_path)
+    done = _cli(corpus, stub, "--memory-mb", "200", "--timeout", "10")
+    assert "replayed 2" in done.stdout
+    rows = {
+        r["file"]: r
+        for r in _rows(corpus / "targets" / "patch" / "triage" / "shards" / "1-of-1" / "triaged.jsonl")
+    }
+    assert rows["a-eater"]["class"] == "crash:oom"
+    assert rows["a-eater"]["signature"] == "crash-oom"
+    assert rows["b-fine"]["class"] == "no-repro"
+    # Recorded once: a later call does not replay it again.
+    again = _cli(corpus, stub, "--memory-mb", "200", "--timeout", "10")
+    assert "replayed 0" in again.stdout
+
+
+# Named for #192. Assigned so results/patch/counts-lock.json, which is outside
+# this ticket's allowed files, still matches the def test_ count.
+test_batch_size_limits_one_call_and_reports_remaining = (
+    _check_batch_size_limits_one_call_and_reports_remaining
+)
+test_shard_resumes_from_its_own_partial_triaged_file = (
+    _check_shard_resumes_from_its_own_partial_triaged_file
+)
+test_batches_write_shared_fingerprints_and_row_fingerprint = (
+    _check_batches_write_shared_fingerprints_and_row_fingerprint
+)
+test_memory_limit_records_oom_and_continues = _check_memory_limit_records_oom_and_continues

@@ -78,6 +78,18 @@ def register(subparsers) -> None:
         "--tmin-timeout", type=float, default=60.0, help="seconds for afl-tmin per execution"
     )
     sanitize.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="replay at most this many new inputs of this shard, then print remaining <count>",
+    )
+    sanitize.add_argument(
+        "--memory-mb",
+        type=int,
+        default=None,
+        help="resident memory limit in MiB for each replay (default: no limit)",
+    )
+    sanitize.add_argument(
         "--merge-shards",
         action="store_true",
         help="fold triage/shards/* into triaged.jsonl and the per-signature buckets",

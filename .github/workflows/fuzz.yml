@@ -1411,13 +1411,22 @@ jobs:
             # piece can end early; the next piece starts again from the grown corpus. The fuzzer log can
             # hold input bytes, so it stays on the runner and only counts are printed.
             code=0
+            # With -jobs, libFuzzer writes each worker's output to fuzz-JOB.log in the working
+            # directory. The image starts in /, which the runner user cannot write, so run in /work.
             docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
-              -v "$bin:/fuzz/patch:ro" -v "$work:/work" rust-fuzz-image \
+              -v "$bin:/fuzz/patch:ro" -v "$work:/work" -w /work rust-fuzz-image \
               /fuzz/patch "-max_total_time=$((MINUTES * 60))" "-timeout=$RUST_TIMEOUT" -rss_limit_mb=0 \
               -workers=4 -jobs=4 \
               -artifact_prefix=/work/crashes/ /work/corpus > "$work/piece-$piece.log" 2>&1 || code=$?
           if [ "$code" -ne 0 ] && ! grep -q '^INFO:' "$work/piece-$piece.log"; then
             echo "rust shard $SHARD piece $piece: cargo-fuzz did not start (exit $code)" >&2
+            echo "rust shard $SHARD piece $piece: last lines of the fuzzer log:" >&2
+            tail -n 40 "$work/piece-$piece.log" >&2 || true
+            for worker_log in "$work"/fuzz-*.log; do
+              [ -f "$worker_log" ] || continue
+              echo "rust shard $SHARD piece $piece: last lines of $(basename "$worker_log"):" >&2
+              tail -n 40 "$worker_log" >&2 || true
+            done
             save "$piece" || true
             exit 1
           fi
@@ -2214,11 +2223,31 @@ jobs:
             echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
             exit 0
           fi
+          cid_file="$RUNNER_TEMP/triage-container.id"
+          rm -f "$cid_file"
+          stop_triage_container() {
+            if [ -s "$cid_file" ]; then
+              docker rm -f "$(cat "$cid_file")" > /dev/null 2>&1 || true
+              rm -f "$cid_file"
+            fi
+          }
+          trap stop_triage_container EXIT
+          trap 'exit 143' TERM INT
+          # One container serves every replay in this job. Starting a new container for each
+          # patch or afl-tmin call is too slow for a shard with thousands of crash files.
+          # Mount /tmp, TMPDIR and RUNNER_TEMP at the same paths, so the temporary directories
+          # darkcomb creates on the runner (replay cwd, {out} and {rej} files, afl-tmin input
+          # and output) are visible inside the container. No network, no token.
+          mounts=(-v "/tmp:/tmp")
+          for dir in "$RUNNER_TEMP" "${TMPDIR:-/tmp}"; do
+            case " /tmp $RUNNER_TEMP " in *" $dir "*) ;; *) mounts+=(-v "$dir:$dir") ;; esac
+          done
+          docker run -d --rm --network=none "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
           bin="$RUNNER_TEMP/triage-patch"
           cat > "$bin" <<'WRAP'
           #!/bin/sh
           # The sanitizer build of GNU patch lives in the fuzz image. No network, no token.
-          exec docker run --rm -i --network=none -e ASAN_OPTIONS -e UBSAN_OPTIONS fuzz-image /opt/gnu/patch-2.8.1/bin/patch "$@"
+          exec docker exec -i -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" /opt/gnu/patch-2.8.1/bin/patch "$@"
           WRAP
           chmod +x "$bin"
           extra=()
@@ -2227,7 +2256,7 @@ jobs:
               tmin="$RUNNER_TEMP/triage-patch-plain"
               cat > "$tmin" <<'WRAP'
           #!/bin/sh
-          exec docker run --rm -i --network=none fuzz-image /opt/gnu/patch-2.8.1-plain/bin/patch "$@"
+          exec docker exec -i "$(cat "$RUNNER_TEMP/triage-container.id")" /opt/gnu/patch-2.8.1-plain/bin/patch "$@"
           WRAP
               chmod +x "$tmin"
               extra+=(--tmin-binary "$tmin")
@@ -2241,9 +2270,8 @@ jobs:
           sep = args.index("--")
           directory = os.path.dirname(os.path.abspath(args[args.index("-i") + 1]))
           inner = args[:sep + 1] + ["/opt/gnu/patch-2.8.1-plain/bin/patch"] + args[sep + 2:]
-          os.execvp("docker", ["docker", "run", "--rm", "-i", "--network=none",
-                               "-v", f"{directory}:{directory}", "-w", directory,
-                               "fuzz-image", "afl-tmin", *inner])
+          cid = open(os.path.join(os.environ["RUNNER_TEMP"], "triage-container.id")).read().strip()
+          os.execvp("docker", ["docker", "exec", "-i", "-w", directory, cid, "afl-tmin", *inner])
           WRAP
                 chmod +x "$RUNNER_TEMP/triage-tools/afl-tmin"
                 export PATH="$RUNNER_TEMP/triage-tools:$PATH"
@@ -2348,10 +2376,31 @@ jobs:
             echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
             exit 0
           fi
+          cid_file="$RUNNER_TEMP/triage-container.id"
+          rm -f "$cid_file"
+          stop_triage_container() {
+            if [ -s "$cid_file" ]; then
+              docker rm -f "$(cat "$cid_file")" > /dev/null 2>&1 || true
+              rm -f "$cid_file"
+            fi
+          }
+          trap stop_triage_container EXIT
+          trap 'exit 143' TERM INT
+          # One container serves every replay in this job. Starting a new container for each
+          # patch or afl-tmin call is too slow for a shard with thousands of crash files.
+          # Mount /tmp, TMPDIR and RUNNER_TEMP at the same paths, so the temporary directories
+          # darkcomb creates on the runner (replay cwd, {out} and {rej} files, afl-tmin input
+          # and output) are visible inside the container. No network, no token.
+          mounts=(-v "/tmp:/tmp")
+          for dir in "$RUNNER_TEMP" "${TMPDIR:-/tmp}"; do
+            case " /tmp $RUNNER_TEMP " in *" $dir "*) ;; *) mounts+=(-v "$dir:$dir") ;; esac
+          done
+          docker run -d --rm --network=none "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
           bin="$RUNNER_TEMP/triage-patch"
           cat > "$bin" <<'WRAP'
           #!/bin/sh
-          exec docker run --rm -i --network=none -e ASAN_OPTIONS -e UBSAN_OPTIONS fuzz-image /opt/gnu/patch-2.8.1/bin/patch "$@"
+          # The sanitizer build of GNU patch lives in the fuzz image. No network, no token.
+          exec docker exec -i -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" /opt/gnu/patch-2.8.1/bin/patch "$@"
           WRAP
           chmod +x "$bin"
           export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0:symbolize=1"

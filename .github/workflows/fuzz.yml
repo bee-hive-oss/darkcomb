@@ -87,10 +87,13 @@ name: Fuzz
 # Rust shards (fj-gh-sync #31): each Rust shard builds patch-rs's cargo-fuzz target patch with
 # nightly Rust and cargo-fuzz in a rust:slim image with rustup nightly, seeds it from targets/<tool>/corpus/ plus its
 # own saved corpus at refs/fuzz/state/<tool>/rust-N, and runs RUN_PIECES pieces of RUN_PIECE_MINUTES with
-# four libFuzzer workers. After
+# four parallel libFuzzer processes in fork mode (-fork=4 -ignore_crashes=1 -ignore_timeouts=1
+# -ignore_ooms=1). After
 # each piece it force-updates refs/fuzz/<run>/<tool>/rust-N with its corpus, its crash artifacts and its
-# corpus as state. A Rust panic is a crash: libFuzzer writes the input and stops, so a piece can end
-# early and the next piece starts again from the grown corpus. The merge job unions the Rust corpora
+# corpus as state. A Rust panic is a crash: libFuzzer writes the input under the artifact prefix, and
+# fork mode keeps fuzzing until -max_total_time, so crash-* and timeout-* files pile up while the piece
+# runs its full time. A piece that still stops early is saved and then fails the job. The merge job
+# unions the Rust corpora
 # with the C corpora before cmin, adds the Rust crash files to targets/<tool>/crashes/, and keeps
 # refs/fuzz/state/<tool>/rust-N.
 
@@ -1407,17 +1410,24 @@ jobs:
             return 1
           }
           for piece in $(seq 1 "$PIECES"); do
-            # A Rust panic is a crash: libFuzzer writes it under the artifact prefix and stops, so the
-            # piece can end early; the next piece starts again from the grown corpus. The fuzzer log can
-            # hold input bytes, so it stays on the runner and only counts are printed.
+            # A Rust panic is a crash: libFuzzer writes it under the artifact prefix. Without fork mode
+            # it then stops, so the piece ends early. Fork mode (-fork=4, four parallel processes) runs
+            # each child until it crashes or times out, keeps the crash-* and timeout-* files it wrote
+            # under the artifact prefix, and starts a new child until -max_total_time. -ignore_crashes=1
+            # keeps going after a crash; timeouts and OOMs are ignored by default in fork mode.
+            # -workers/-jobs cannot be combined with -fork: libFuzzer starts the workers first and each
+            # worker would run its own -fork=4. The fuzzer log can hold input bytes, so it stays on the
+            # runner and only counts are printed.
             code=0
-            # With -jobs, libFuzzer writes each worker's output to fuzz-JOB.log in the working
-            # directory. The image starts in /, which the runner user cannot write, so run in /work.
+            started=$(date +%s)
+            # Run in /work, the mounted work directory, so anything libFuzzer writes to the working
+            # directory lands where the runner user can write.
             docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
               -v "$bin:/fuzz/patch:ro" -v "$work:/work" -w /work rust-fuzz-image \
               /fuzz/patch "-max_total_time=$((MINUTES * 60))" "-timeout=$RUST_TIMEOUT" -rss_limit_mb=0 \
-              -workers=4 -jobs=4 \
+              -fork=4 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
               -artifact_prefix=/work/crashes/ /work/corpus > "$work/piece-$piece.log" 2>&1 || code=$?
+            elapsed=$(( $(date +%s) - started ))
           if [ "$code" -ne 0 ] && ! grep -q '^INFO:' "$work/piece-$piece.log"; then
             echo "rust shard $SHARD piece $piece: cargo-fuzz did not start (exit $code)" >&2
             echo "rust shard $SHARD piece $piece: last lines of the fuzzer log:" >&2
@@ -1430,7 +1440,12 @@ jobs:
             save "$piece" || true
             exit 1
           fi
-            runs=$(sed -n 's/^Done \([0-9]*\) runs.*/\1/p' "$work/piece-$piece.log" | tail -n 1)
+            # Fork mode prints status lines like "#12946: cov: 30 ft: 32 corp: 3 exec/s: 119 oom/timeout/crash: 0/16/8 time: 20s job: 24 dft_time: 0".
+            # The last one holds the run count. Other libFuzzer modes print "Done N runs".
+            runs=$(sed -n 's/^#\([0-9][0-9]*\): cov: .* oom\/timeout\/crash: .*/\1/p' "$work/piece-$piece.log" | tail -n 1)
+            if [ -z "$runs" ]; then
+              runs=$(sed -n 's/^Done \([0-9]*\) runs.*/\1/p' "$work/piece-$piece.log" | tail -n 1)
+            fi
             found=$(grep -c 'ERROR: libFuzzer' "$work/piece-$piece.log" || true)
             echo "rust shard $SHARD piece $piece: exit $code, ${runs:-0} runs, $found crashes or timeouts, corpus $(find "$work/corpus" -type f | wc -l), crash files $(find "$work/crashes" -type f | wc -l)"
             {
@@ -1440,6 +1455,14 @@ jobs:
               echo "- crash files: $(find "$work/crashes" -type f | wc -l)"
             } >> "$GITHUB_STEP_SUMMARY"
             save "$piece"
+            # Fork mode ends with "INFO: exiting: N time: Ns" and the exit code of its last child, so a
+            # full-time piece can exit nonzero after crashes or timeouts. It prints no "Done" line.
+            # A piece that ended well before its time limit (limit minus a 120 second margin for
+            # startup and wrapping up) stopped early: it is already saved, so fail the job.
+            if [ "$elapsed" -lt $((MINUTES * 60 - 120)) ] && { { [ "$code" -ne 0 ] && grep -q 'ERROR: libFuzzer' "$work/piece-$piece.log"; } || ! grep -q '^Done ' "$work/piece-$piece.log"; }; then
+              echo "rust shard $SHARD piece $piece: stopped early after $elapsed seconds" >&2
+              exit 1
+            fi
           done
 
 

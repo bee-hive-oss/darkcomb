@@ -9,14 +9,15 @@ total. Missing files and missing fields fail. They are not treated as zero.
 from __future__ import annotations
 
 import json
-import re
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from darkcomb import repo_root
 
 FIELDS = ("corpus", "paths", "tests")
-_TEST_DEF = re.compile(r"^def test_", re.MULTILINE)
 _SUMMARIES = ("c-coverage-summary.json", "rust-coverage-summary.json")
 
 
@@ -145,16 +146,59 @@ def _path_total(document: object, path: Path) -> int:
     raise SystemExit(f"missing path count: {path}")
 
 
+_COLLECT = """
+import sys
+
+import pytest
+
+
+class _Collected:
+    def __init__(self):
+        self.nodeids = []
+
+    def pytest_collection_finish(self, session):
+        self.nodeids = [item.nodeid for item in session.items]
+
+
+collected = _Collected()
+code = pytest.main(
+    ["--collect-only", "-q", "-p", "no:cacheprovider", "tests"],
+    plugins=[collected],
+)
+if code != 0:
+    print(f"pytest collection exit code {int(code)}", file=sys.stderr)
+    sys.exit(1)
+print(len(collected.nodeids))
+"""
+
+
 def _tests(root: Path) -> int:
+    """Return the number of tests pytest collects from tests/."""
     folder = root / "tests"
     if not folder.is_dir():
         raise SystemExit(f"missing tests directory: {folder}")
-    files = sorted(folder.glob("test_*.py"))
-    if not files:
-        raise SystemExit(f"missing tests: {folder}")
-    total = 0
-    for path in files:
-        total += len(_TEST_DEF.findall(path.read_text(encoding="utf-8")))
+    env = dict(os.environ)
+    env.pop("PYTEST_ADDOPTS", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _COLLECT],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise SystemExit(f"test collection failed: {folder}: {exc}") from exc
+    if done.returncode != 0:
+        detail = (done.stderr.strip() or done.stdout.strip()).splitlines()
+        tail = detail[-1] if detail else f"exit code {done.returncode}"
+        raise SystemExit(f"test collection failed: {folder}: {tail}")
+    lines = done.stdout.strip().splitlines()
+    if not lines or not lines[-1].isdigit():
+        raise SystemExit(f"test collection failed: {folder}: no collected count")
+    total = int(lines[-1])
     if total == 0:
         raise SystemExit(f"missing tests: {folder}")
     return total

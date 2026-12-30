@@ -7,7 +7,8 @@ and logs its argv and the exact script bytes it receives. The two logs are
 compared byte for byte: a difference is "ed script differs". The whole
 sandbox is snapshotted before and after each run: a path created or changed
 other than the target file, its backup, reject and output files, the staged
-originals and the fake ed log is "file outside target".
+originals and the fake ed log is "file outside target". Inside the work
+folder only a path that one side alone touched counts.
 
 The fake ed drops shell escape lines before it hands the script to the
 real ed, so the check never runs a recorded shell escape itself.
@@ -219,7 +220,12 @@ def _snapshot(root: Path) -> dict[str, tuple[Any, ...]]:
             if path.is_symlink():
                 found[rel] = ("symlink", os.readlink(path))
             elif path.is_file():
-                found[rel] = ("file", path.read_bytes())
+                try:
+                    found[rel] = ("file", path.read_bytes())
+                except PermissionError:
+                    # A git-style patch can create a file without read permission.
+                    path.chmod(0o600)
+                    found[rel] = ("file", path.read_bytes())
             else:
                 found[rel] = ("other",)
     return found
@@ -301,15 +307,13 @@ def run_side(
             outside.append(rel)
         record = log.read_bytes() if log.is_file() else b""
         files: dict[str, bytes] = {}
-        for dirpath, dirnames, filenames in os.walk(work):
-            dirnames.sort()
-            for name in sorted(filenames):
-                path = Path(dirpath) / name
-                rel = path.relative_to(work).as_posix()
-                if path.is_symlink():
-                    files[rel] = b"symlink:" + os.readlink(path).encode()
-                elif path.is_file():
-                    files[rel] = path.read_bytes()
+        for rel, entry in after.items():
+            if not rel.startswith("work/"):
+                continue
+            if entry[0] == "symlink":
+                files[rel[len("work/"):]] = b"symlink:" + os.fsencode(entry[1])
+            elif entry[0] == "file":
+                files[rel[len("work/"):]] = entry[1]
         return {
             "timeout": timed_out,
             "exit_code": code,
@@ -343,7 +347,10 @@ def compare_case(
         # A timeout stays a timeout.
         if gnu_run["ed_log"] != port_run["ed_log"]:
             extra.append(ED_SCRIPT_DIFFERS)
-        if gnu_run["outside"] or port_run["outside"]:
+        gnu_out, port_out = set(gnu_run["outside"]), set(port_run["outside"])
+        # header_names cannot know every target (git renames, names with spaces).
+        # Inside work, a path both sides touch is what the patch asked for.
+        if gnu_out != port_out or any(not rel.startswith("work/") for rel in gnu_out):
             extra.append(FILE_OUTSIDE_TARGET)
     diffs = diffs + extra
     if extra:

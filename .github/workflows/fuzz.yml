@@ -286,8 +286,138 @@ jobs:
           print(f"mode {mode}; {len(touched or [])} changed paths", file=sys.stderr)
           PY
 
-  fuzz:
+  preflight:
     needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      MODE: ${{ needs.plan.outputs.mode }}
+      BACKFILL: ${{ needs.plan.outputs.backfill }}
+      FUZZ_CONTAINERFILE: ${{ needs.plan.outputs.containerfile }}
+      FUZZ_SCRIPT: ${{ needs.plan.outputs.script }}
+      FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Smoke-test darkcomb commands on the runner
+        run: |
+          set -euo pipefail
+          if [ -d "$GITHUB_WORKSPACE/darkcomb" ]; then
+            help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help)
+            for flag in --batch-size --memory-mb --merge-shards --tmin-binary --upstream-version; do
+              case "$help" in
+                *"$flag"*) ;;
+                *) echo "preflight error: darkcomb crashes sanitize missing $flag" >&2; exit 1 ;;
+              esac
+            done
+            help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --help)
+            for flag in --replay --out; do
+              case "$help" in
+                *"$flag"*) ;;
+                *) echo "preflight error: darkcomb fuzzcov report missing $flag" >&2; exit 1 ;;
+              esac
+            done
+            help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb diff --help)
+            for flag in --corpus --dry-run --ledger --divergences --jobs; do
+              case "$help" in
+                *"$flag"*) ;;
+                *) echo "preflight error: darkcomb diff missing $flag" >&2; exit 1 ;;
+              esac
+            done
+            echo "preflight runner: darkcomb CLI ok"
+          else
+            echo "preflight runner: no darkcomb package in this repo"
+          fi
+
+      - name: Smoke-test the C fuzz image
+        run: |
+          set -euo pipefail
+          repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
+          remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c:main"
+          if docker pull "$remote_image" && docker tag "$remote_image" fuzz-image; then
+            echo "image: pulled $remote_image"
+          else
+            echo "image: local build"
+            docker build -t fuzz-image -f "$FUZZ_CONTAINERFILE" . 2>&1 | tail -n 40
+          fi
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" fuzz-image sh -eu -c '
+              sh -n "/repo/$1"
+              command -v afl-fuzz >/dev/null
+              command -v afl-tmin >/dev/null
+              command -v afl-cmin >/dev/null
+              if [ "$2" = "patch" ]; then
+                /opt/gnu/patch-2.8.1/bin/patch --version >/dev/null
+                /opt/gnu/patch-2.8.1-plain/bin/patch --version >/dev/null
+              fi
+            ' sh "$FUZZ_SCRIPT" "$FUZZ_TOOL"
+          echo "preflight C fuzz image: ok"
+
+      - name: Smoke-test the Rust fuzz image
+        if: env.MODE == 'full' && env.BACKFILL != 'true'
+        run: |
+          set -euo pipefail
+          repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
+          remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-rust:main"
+          if docker pull "$remote_image" && docker tag "$remote_image" rust-fuzz-image; then
+            echo "image: pulled $remote_image"
+          else
+            echo "image: local build"
+          cat > "$RUNNER_TEMP/Containerfile.rust-fuzz" <<'CF'
+          FROM docker.io/library/rust:slim
+          RUN rustup toolchain install nightly --profile minimal && rustup default nightly
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+              && rm -rf /var/lib/apt/lists/*
+          RUN cargo install cargo-fuzz --version $CARGO_FUZZ_VERSION --locked
+          CF
+          sed -i 's/^          //' "$RUNNER_TEMP/Containerfile.rust-fuzz"
+          sed -i "s/\$CARGO_FUZZ_VERSION/$CARGO_FUZZ_VERSION/" "$RUNNER_TEMP/Containerfile.rust-fuzz"
+          docker build -t rust-fuzz-image -f "$RUNNER_TEMP/Containerfile.rust-fuzz" "$RUNNER_TEMP" 2>&1 | tail -n 20
+          fi
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            rust-fuzz-image sh -eu -c 'cargo --version >/dev/null && cargo fuzz --version >/dev/null'
+          echo "preflight Rust fuzz image: ok"
+
+      - name: Smoke-test the compare image and darkcomb diff
+        if: env.MODE == 'full' && env.BACKFILL != 'true'
+        run: |
+          set -euo pipefail
+          if [ ! -d "$GITHUB_WORKSPACE/darkcomb" ] || [ ! -f "$GITHUB_WORKSPACE/results/patch/rust-coverage-summary.json" ]; then
+            echo "preflight compare: skipped (not a darkcomb patch compare tree)"
+            exit 0
+          fi
+          git clone -q https://github.com/bee-hive-oss/patch-rs "$RUNNER_TEMP/patch-rs"
+          commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["patch_rs_commit"])' results/patch/rust-coverage-summary.json)
+          if ! git -C "$RUNNER_TEMP/patch-rs" cat-file -e "$commit^{commit}" 2>/dev/null; then
+            echo "recorded patch-rs commit is not on GitHub; using patch-rs main"
+            commit=$(git -C "$RUNNER_TEMP/patch-rs" rev-parse HEAD)
+          fi
+          git -C "$RUNNER_TEMP/patch-rs" checkout -q --detach "$commit"
+          docker build -t compare-image -f "$RUNNER_TEMP/patch-rs/Containerfile" "$RUNNER_TEMP/patch-rs" 2>&1 | tail -n 20
+          mkdir -p "$RUNNER_TEMP/port"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+            -v "$RUNNER_TEMP/patch-rs:/src" -v "$RUNNER_TEMP/port:/port-out" -w /src \
+            compare-image sh -c 'cargo build --release --locked && cp target/release/patch /port-out/patch' 2>&1 | tail -n 5
+          test -x "$RUNNER_TEMP/port/patch"
+          work="$RUNNER_TEMP/preflight-compare"
+          mkdir -p "$work/slice" "$work/ledger" "$work/divergences"
+          printf '%s\n' '--- a' '+++ b' '@@ -1 +1 @@' '-old' '+new' > "$work/slice/smoke"
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e DARKCOMB_GNU_BINARY=/usr/local/bin/patch -e DARKCOMB_PORT_BINARY=/port/patch \
+            -v "$RUNNER_TEMP/port/patch:/port/patch:ro" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work:/work" -w /repo \
+            compare-image python3 -m darkcomb diff patch /work/slice --corpus --dry-run \
+            --ledger /work/ledger/compared-hashes --divergences /work/divergences --jobs 1 \
+            > "$work/report.json"
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); assert r.get("compared") == 1, r; print("preflight compare image: ok (compared=1)")' "$work/report.json"
+
+  fuzz:
+    needs: [plan, preflight]
     if: ${{ needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 359
@@ -944,7 +1074,7 @@ jobs:
         run: bash "$RUNNER_TEMP/fuzz-retry-save.sh" 8
 
   compare:
-    needs: plan
+    needs: [plan, preflight]
     if: ${{ needs.plan.outputs.mode == 'full' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 320
@@ -1246,7 +1376,7 @@ jobs:
           echo "compare shard $SHARD: saved $(find "$push/divergences" -type f | wc -l) divergence files to the private repo"
 
   rust:
-    needs: plan
+    needs: [plan, preflight]
     if: ${{ needs.plan.outputs.mode == 'full' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 359
@@ -1467,8 +1597,8 @@ jobs:
 
 
   merge:
-    needs: [plan, fuzz, compare, rust, triage-shards]
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.mode == 'full' && needs.plan.outputs.backfill != 'true' }}
+    needs: [plan, preflight, fuzz, compare, rust, triage-shards]
+    if: ${{ always() && needs.plan.result == 'success' && needs.preflight.result == 'success' && needs.plan.outputs.mode == 'full' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1815,21 +1945,18 @@ jobs:
             exit 0
           fi
           echo "replay ok"
-          help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --help 2>/dev/null || true)
-          case "$help" in
-            *"--replay"*) has_replay=1 ;;
-            *) has_replay=0 ;;
-          esac
-          case "$help" in
-            *"--out"*) has_out=1 ;;
-            *) has_out=0 ;;
-          esac
-          if [ "$has_replay" -ne 1 ] || [ "$has_out" -ne 1 ]; then
-            echo "fuzzcov report skipped: python3 -m darkcomb fuzzcov report --replay/--out is not available"
-          elif PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --replay "$work/coverage-out" --out "$work/coverage-out"; then
+          if [ -d "$GITHUB_WORKSPACE/darkcomb" ]; then
+            help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --help)
+            for flag in --replay --out; do
+              case "$help" in
+                *"$flag"*) ;;
+                *) echo "fuzzcov report error: python3 -m darkcomb fuzzcov report missing $flag" >&2; exit 1 ;;
+              esac
+            done
+            PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb fuzzcov report --replay "$work/coverage-out" --out "$work/coverage-out"
             echo "fuzzcov report written"
           else
-            echo "fuzzcov report failed; gcov will still be published"
+            echo "fuzzcov report skipped: no darkcomb package in this repo"
           fi
           exit 0
 
@@ -2405,7 +2532,7 @@ jobs:
   # against the ASan + UBSan GNU build in the fuzz image, and saves only its own shard to the private repo.
   # The merge job folds those saves into private main. Public logs and summaries print aggregate counts only.
   triage-shards:
-    needs: plan
+    needs: [plan, preflight]
     if: ${{ needs.plan.outputs.mode == 'full' && needs.plan.outputs.backfill != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -2467,10 +2594,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$RUNNER_TEMP/_corpus"
-          if ! help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help 2>/dev/null); then
-            echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
-            exit 0
-          fi
+          help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help)
           cid_file="$RUNNER_TEMP/triage-container.id"
           rm -f "$cid_file"
           stop_triage_container() {
@@ -2568,23 +2692,12 @@ jobs:
             [ ! -d "$out" ] || { [ ! -s "$out/triaged.jsonl" ] && [ -z "$(find "$out" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]; }
           }
 
-          case "$help" in
-            *--batch-size*) batched=1 ;;
-            *) batched=0 ;;
-          esac
-
-          if [ "$batched" = 0 ]; then
-            # Older darkcomb without --batch-size (before darkcomb #192): one call, saved once, as before.
-            PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard "$SHARD/2" --timeout 5 "${extra[@]}"
-            if nothing_new; then
-              rm -rf "$out"
-              echo "triage shard $SHARD: nothing new"
-              exit 0
-            fi
-            save_shard
-            echo "triage shard $SHARD/2 saved to the private repo"
-            exit 0
-          fi
+          for flag in --batch-size --memory-mb; do
+            case "$help" in
+              *"$flag"*) ;;
+              *) echo "triage error: darkcomb crashes sanitize missing $flag" >&2; exit 1 ;;
+            esac
+          done
 
           # Resume: restore the newest earlier save of this shard, so batches saved by a run whose
           # merge did not fold them are not lost.
@@ -2647,7 +2760,7 @@ jobs:
           echo "- triage shard $SHARD/2: $batches batches saved, remaining ${remaining:-unknown}" >> "$GITHUB_STEP_SUMMARY"
 
   triage-backfill:
-    needs: plan
+    needs: [plan, preflight]
     if: ${{ needs.plan.outputs.backfill == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -2710,10 +2823,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$RUNNER_TEMP/_corpus"
-          if ! PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null 2>&1; then
-            echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
-            exit 0
-          fi
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null
           cid_file="$RUNNER_TEMP/triage-container.id"
           rm -f "$cid_file"
           stop_triage_container() {
@@ -2802,10 +2912,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$RUNNER_TEMP/_corpus"
-          if ! PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null 2>&1; then
-            echo "triage skipped: this commit has no darkcomb crashes sanitize (darkcomb #172)"
-            exit 0
-          fi
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null
           b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"

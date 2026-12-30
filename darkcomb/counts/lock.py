@@ -86,8 +86,6 @@ def register(subparsers) -> None:
     nested = command.add_subparsers(dest="counts_command", required=True)
     check = nested.add_parser("check", help="compare the tree with the count lock")
     check.set_defaults(func=_run)
-    # pytest builds this parser, so ./check.sh fails when a locked count drops.
-    check_repo(repo_root())
 
 
 def _run(_args) -> int:

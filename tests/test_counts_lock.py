@@ -1,6 +1,7 @@
 """The counts lock counts every test pytest collects."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -119,3 +120,36 @@ def test_lock_matches_collected_tests_on_this_tree():
     collected = [line for line in done.stdout.splitlines() if "::" in line]
     assert locked["tests"] == len(collected)
     assert measure(ROOT)["tests"] == len(collected)
+
+
+def test_commands_start_without_pytest(tmp_path):
+    blocker = tmp_path / "pytest.py"
+    blocker.write_text(
+        'raise ModuleNotFoundError("No module named \'pytest\'")\n',
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
+    for argv in (["diff", "--help"], ["crashes", "sanitize", "--help"]):
+        done = subprocess.run(
+            [sys.executable, "-m", "darkcomb", *argv],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert "test collection failed" not in done.stderr
+
+
+def test_counts_check_command_exits_zero_on_repo_root():
+    done = subprocess.run(
+        [sys.executable, "-m", "darkcomb", "counts", "check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr

@@ -1,7 +1,7 @@
 {
   "schema": "darkcomb.counts-lock.v1",
   "target": "patch",
-  "corpus": 6,
+  "corpus": 10,
   "paths": 10162,
-  "tests": 225
+  "tests": 232
 }

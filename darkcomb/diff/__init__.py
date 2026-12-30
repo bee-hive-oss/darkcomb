@@ -36,6 +36,11 @@ def register(subparsers) -> None:
         help="corpus mode: real apply, compare written files",
     )
     command.add_argument(
+        "--ed-real",
+        action="store_true",
+        help="corpus mode: real apply that records the script each side sends to ed",
+    )
+    command.add_argument(
         "--divergences",
         default="",
         help="private directory for new divergence drafts",
@@ -74,6 +79,11 @@ def _run(args) -> int:
     folder = Path(args.inputs)
     if args.dry_run and args.apply:
         raise SystemExit("pass only one of --dry-run and --apply")
+    ed_real = bool(getattr(args, "ed_real", False))
+    if ed_real and args.dry_run:
+        raise SystemExit("--ed-real cannot be combined with --dry-run")
+    if ed_real and args.apply:
+        raise SystemExit("--ed-real cannot be combined with --apply")
     mode = "apply" if args.apply else "dry-run"
     dest = Path(args.divergences) if args.divergences else None
     dedupe = bool(getattr(args, "shrink_and_dedupe", False))
@@ -85,6 +95,22 @@ def _run(args) -> int:
             "shrink_and_dedupe": True,
             "shrink_max_calls": args.shrink_max_calls,
         }
+    if ed_real:
+        from darkcomb.diff.ed_real import run_ed_real
+
+        if not (args.corpus or looks_like_corpus(folder) or folder.is_dir()):
+            raise SystemExit("--ed-real needs a corpus directory")
+        report = run_ed_real(
+            root,
+            args.target,
+            folder,
+            ledger=Path(args.ledger) if args.ledger else None,
+            divergences=dest,
+            jobs=args.jobs,
+        )
+        json.dump(report, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
     if args.ledger:
         from darkcomb.diff.ledger import compare_unseen
 

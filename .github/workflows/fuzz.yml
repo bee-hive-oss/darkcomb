@@ -1346,6 +1346,74 @@ jobs:
             > "$work/report.json"
           python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("compare shard " + sys.argv[2] + ": compared " + str(r.get("compared")) + ", divergences " + str(r.get("divergences")))' "$work/report.json" "$SHARD"
 
+      - name: Pick this compare shard's real-run ed inputs
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compare"
+          repo="$RUNNER_TEMP/_corpus"
+          mkdir -p "$work/corpus" "$work/ed-real/slice" "$work/ed-real/divergences" "$work/ed-real/ledger"
+          if [ -d "$repo/targets/$FUZZ_TOOL/corpus" ]; then
+            cp -a "$repo/targets/$FUZZ_TOOL/corpus/." "$work/corpus/"
+          fi
+          # Only the real-run ledger decides what is new here; the dry-run ledger is not read.
+          if [ -f "$repo/targets/$FUZZ_TOOL/ed-real-compared-hashes" ]; then
+            cp "$repo/targets/$FUZZ_TOOL/ed-real-compared-hashes" "$work/ed-real/ledger/ed-real-compared-hashes"
+          fi
+          python3 - "$work" "$SHARD" "$RUN_COMPARE_SHARDS" <<'PY'
+          import hashlib, shutil, sys
+          from pathlib import Path
+          work, shard, count = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          ledger = work / "ed-real" / "ledger" / "ed-real-compared-hashes"
+          seen = set()
+          if ledger.is_file():
+              seen = {line.strip() for line in ledger.read_text().splitlines() if line.strip()}
+          total = picked = 0
+          for path in sorted((work / "corpus").iterdir()):
+              if not path.is_file():
+                  continue
+              total += 1
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              if digest in seen or int(digest[:8], 16) % count != shard - 1:
+                  continue
+              shutil.copyfile(path, work / "ed-real" / "slice" / path.name)
+              picked += 1
+          print(f"corpus files: {total}; already checked in the real run: {len(seen)}; this shard checks: {picked}")
+          PY
+
+      - name: Real-run ed check of GNU and the port on this shard
+        if: env.HAS_CORPUS_TOKEN == 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/compare"
+          if [ -z "$(find "$work/ed-real/slice" -type f -print -quit)" ]; then
+            echo "ed real shard $SHARD: nothing new"
+            exit 0
+          fi
+          mounts=(--user "$(id -u):$(id -g)" -e HOME=/tmp
+            -e DARKCOMB_GNU_BINARY=/usr/local/bin/patch -e DARKCOMB_PORT_BINARY=/port/patch
+            -v "$RUNNER_TEMP/port/patch:/port/patch:ro"
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work:/work" -w /repo)
+          if ! help=$(docker run --rm --network=none "${mounts[@]}" compare-image python3 -m darkcomb diff --help); then
+            printf '%s\n' "$help" >&2
+            echo "ed real shard $SHARD: darkcomb diff --help failed" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$help" | grep -q -- '--ed-real'; then
+            printf '%s\n' "$help" >&2
+            echo "ed real shard $SHARD: darkcomb diff does not support --ed-real (needs darkcomb #199)" >&2
+            exit 1
+          fi
+          # Real apply with a recording fake ed; the ledger copy is separate from the dry-run ledger.
+          if ! docker run --rm --network=none "${mounts[@]}" \
+            compare-image python3 -m darkcomb diff patch /work/ed-real/slice --corpus --ed-real \
+            --ledger /work/ed-real/ledger/ed-real-compared-hashes --divergences /work/ed-real/divergences --jobs 4 \
+            > "$work/ed-real/report.json"; then
+            echo "ed real shard $SHARD: darkcomb diff --ed-real failed" >&2
+            exit 1
+          fi
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("ed real shard " + sys.argv[2] + ": compared " + str(r.get("compared")) + ", divergences " + str(r.get("divergences")))' "$work/ed-real/report.json" "$SHARD"
+
       - name: Save this compare shard to the private repo
         if: env.HAS_CORPUS_TOKEN == 'true'
         env:
@@ -1363,6 +1431,13 @@ jobs:
           mkdir -p "$push/divergences" "$push/ledger" "$push/slice"
           if [ -d "$work/divergences" ]; then cp -a "$work/divergences/." "$push/divergences/"; fi
           if [ -f "$work/ledger/compared-hashes" ]; then cp "$work/ledger/compared-hashes" "$push/ledger/"; fi
+          if [ -d "$work/ed-real/divergences" ]; then
+            mkdir -p "$push/ed-real-divergences"
+            cp -a "$work/ed-real/divergences/." "$push/ed-real-divergences/"
+          fi
+          if [ -f "$work/ed-real/ledger/ed-real-compared-hashes" ]; then
+            cp "$work/ed-real/ledger/ed-real-compared-hashes" "$push/ledger/"
+          fi
           cp -a "$work/slice/." "$push/slice/"
           git -C "$push" add -A
           git -C "$push" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
@@ -1666,6 +1741,14 @@ jobs:
               fi
               if git -C "$repo" cat-file -e "$ref:ledger/compared-hashes" 2>/dev/null; then
                 git -C "$repo" show "$ref:ledger/compared-hashes" > "$work/ledgers/$name"
+              fi
+              if [ -n "$(git -C "$repo" ls-tree --name-only "$ref" ed-real-divergences)" ]; then
+                mkdir -p "$work/ed-real-divergences/$name"
+                git -C "$repo" archive "$ref" ed-real-divergences | tar -x -C "$work/ed-real-divergences/$name" --strip-components=1
+              fi
+              if [ -n "$(git -C "$repo" ls-tree --name-only "$ref" ledger/ed-real-compared-hashes)" ]; then
+                mkdir -p "$work/ed-real-ledgers"
+                git -C "$repo" show "$ref:ledger/ed-real-compared-hashes" > "$work/ed-real-ledgers/$name"
               fi
               compares=$((compares + 1))
               continue ;;
@@ -2054,6 +2137,17 @@ jobs:
           if [ -n "$(find "$work/ledgers" -type f -print -quit 2>/dev/null)" ]; then
             { cat "$work/ledgers"/*; if [ -f "$dest/compared-hashes" ]; then cat "$dest/compared-hashes"; fi; } | sed '/^$/d' | sort -u > "$dest/compared-hashes.new"
             mv "$dest/compared-hashes.new" "$dest/compared-hashes"
+          fi
+          if [ -d "$work/ed-real-divergences" ]; then
+            # Real-run ed divergence drafts grow only. A draft whose name is already taken is kept as is.
+            mkdir -p "$dest/divergences"
+            while IFS= read -r -d '' f; do
+              [ -e "$dest/divergences/$(basename "$f")" ] || cp "$f" "$dest/divergences/"
+            done < <(find "$work/ed-real-divergences" -type f -print0)
+          fi
+          if [ -d "$work/ed-real-ledgers" ] && [ -n "$(find "$work/ed-real-ledgers" -type f -print -quit)" ]; then
+            { cat "$work/ed-real-ledgers"/*; if [ -f "$dest/ed-real-compared-hashes" ]; then cat "$dest/ed-real-compared-hashes"; fi; } | sed '/^$/d' | sort -u > "$dest/ed-real-compared-hashes.new"
+            mv "$dest/ed-real-compared-hashes.new" "$dest/ed-real-compared-hashes"
           fi
           # Run log (darkcomb #125): one small record per run for this tool, appended to
           # targets/<tool>/runs.jsonl in the private repo. Counts only.

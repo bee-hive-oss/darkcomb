@@ -95,7 +95,8 @@ name: Fuzz
 # runs its full time. A piece that still stops early is saved and then fails the job. The merge job
 # unions the Rust corpora
 # with the C corpora before cmin, adds the Rust crash files to targets/<tool>/crashes/, and keeps
-# refs/fuzz/state/<tool>/rust-N.
+# refs/fuzz/state/<tool>/rust-N. Rust crash files are named rust-<kind>-<place>-<hash>, at most 3 per place:
+# triage replays on GNU patch only, so by content alone every Rust panic would be one more no-repro file.
 
 on:
   push:
@@ -1409,6 +1410,18 @@ jobs:
             echo "rust shard $SHARD piece $piece: could not save to the private repo" >&2
             return 1
           }
+          # Give each new crash file the name of the place it failed at, smallest first, and keep 3 per place.
+          cat > "$work/name-crashes.sh" <<'NAME'
+          cd /work/crashes || exit 0
+          for f in $(ls -Sr); do
+            case $f in crash-*|timeout-*|oom-*|leak-*) ;; *) continue ;; esac
+            place=$(timeout -k 1 "$1" /fuzz/patch -rss_limit_mb=0 "$f" 2>&1 \
+              | sed -n 's/.*panicked at \([^ ]*:[0-9]*\):[0-9]*:.*/\1/p; s/.*C vs Rust mismatch: //p; s/^SUMMARY: //p' \
+              | head -n 1 | tr -c 'A-Za-z0-9\n' _ | cut -c1-100)
+            place="rust-${f%%-*}-${place:-unknown}"
+            if [ "$(ls "$place"-* 2>/dev/null | wc -l)" -ge 3 ]; then rm -f "$f"; else mv "$f" "$place-${f#*-}"; fi
+          done
+          NAME
           for piece in $(seq 1 "$PIECES"); do
             # A Rust panic is a crash: libFuzzer writes it under the artifact prefix. Without fork mode
             # it then stops, so the piece ends early. Fork mode (-fork=4, four parallel processes) runs
@@ -1428,6 +1441,9 @@ jobs:
               -fork=4 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
               -artifact_prefix=/work/crashes/ /work/corpus > "$work/piece-$piece.log" 2>&1 || code=$?
             elapsed=$(( $(date +%s) - started ))
+            # A crash file that keeps its libFuzzer name here is saved all the same.
+            timeout -k 30 10m docker run --rm --init --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -v "$bin:/fuzz/patch:ro" -v "$work:/work" rust-fuzz-image sh /work/name-crashes.sh "$RUST_TIMEOUT" > /dev/null 2>&1 || true
           if [ "$code" -ne 0 ] && ! grep -q '^INFO:' "$work/piece-$piece.log"; then
             echo "rust shard $SHARD piece $piece: cargo-fuzz did not start (exit $code)" >&2
             echo "rust shard $SHARD piece $piece: last lines of the fuzzer log:" >&2
@@ -1893,6 +1909,14 @@ jobs:
           skip = sorted(d[:40] for d, g in of_digest.items() if kept.get(g, 0) >= 3 and not any(d.startswith(n) for n in names))
           out.write_text("".join(h + chr(10) for h in skip), encoding="utf-8")
           PY
+          # Rust crash files carry the place they failed at. Keep 3 per place, apart from the C fingerprints.
+          while IFS= read -r -d '' f; do
+            name=$(basename "$f")
+            if [ ! -e "$dest/crashes/$name" ] && [ "$(find "$dest/crashes" -name "${name%-*}-*" | wc -l)" -lt 3 ]; then
+              cp "$f" "$dest/crashes/$name"
+            fi
+            rm -f "$f"
+          done < <(find "$work/shard-crashes" -type f -name 'rust-*' -print0)
           skipped=0
           while IFS= read -r -d '' f; do
             h=$(sha256sum "$f" | cut -c1-40)

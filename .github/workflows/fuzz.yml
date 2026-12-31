@@ -1271,6 +1271,10 @@ jobs:
           fi
           git -C "$RUNNER_TEMP/patch-rs" checkout -q --detach "$commit"
           echo "patch-rs commit: $commit"
+          # The compared-hashes lists name this src/ tree: a changed port has not been compared with anything
+          # yet. Not the commit, because most commits there only add a scoreboard row.
+          source=$(git -C "$RUNNER_TEMP/patch-rs" rev-parse "$commit:src")
+          echo "PORT_SOURCE=${source:0:12}" >> "$GITHUB_ENV"
           # darkcomb #137: when the cached GNU patch tarball is in place, build a copy of patch-rs's
           # Containerfile that copies it in instead of downloading it. patch-rs itself is not changed.
           cmp_cf="$RUNNER_TEMP/patch-rs/Containerfile"
@@ -1307,13 +1311,18 @@ jobs:
             cp "$repo/targets/$FUZZ_TOOL/compared-hashes" "$work/ledger/compared-hashes"
           fi
           python3 - "$work" "$SHARD" "$RUN_COMPARE_SHARDS" <<'PY'
-          import hashlib, shutil, sys
+          import hashlib, os, shutil, sys
           from pathlib import Path
           work, shard, count = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          port = os.environ["PORT_SOURCE"]
           ledger = work / "ledger" / "compared-hashes"
           seen = set()
           if ledger.is_file():
-              seen = {line.strip() for line in ledger.read_text().splitlines() if line.strip()}
+              rows = (line.split() for line in ledger.read_text().splitlines())
+              seen = {row[0] for row in rows if row[1:] == [port]}
+          # darkcomb diff works on plain hashes. The saved list has the port behind each one.
+          (ledger.parent / "this-port").write_text("".join(f"{digest}\n" for digest in sorted(seen)))
+          ledger.write_text("".join(f"{digest} {port}\n" for digest in sorted(seen)))
           total = picked = 0
           for path in sorted((work / "corpus").iterdir()):
               if not path.is_file():
@@ -1342,8 +1351,9 @@ jobs:
             -v "$RUNNER_TEMP/port/patch:/port/patch:ro" \
             -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work:/work" -w /repo \
             compare-image python3 -m darkcomb diff patch /work/slice --corpus --dry-run \
-            --ledger /work/ledger/compared-hashes --divergences /work/divergences --jobs 4 \
+            --ledger /work/ledger/this-port --divergences /work/divergences --jobs 4 \
             > "$work/report.json"
+          sed "s/$/ $PORT_SOURCE/" "$work/ledger/this-port" > "$work/ledger/compared-hashes"
           python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("compare shard " + sys.argv[2] + ": compared " + str(r.get("compared")) + ", divergences " + str(r.get("divergences")))' "$work/report.json" "$SHARD"
 
       - name: Pick this compare shard's real-run ed inputs
@@ -1361,13 +1371,18 @@ jobs:
             cp "$repo/targets/$FUZZ_TOOL/ed-real-compared-hashes" "$work/ed-real/ledger/ed-real-compared-hashes"
           fi
           python3 - "$work" "$SHARD" "$RUN_COMPARE_SHARDS" <<'PY'
-          import hashlib, shutil, sys
+          import hashlib, os, shutil, sys
           from pathlib import Path
           work, shard, count = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          port = os.environ["PORT_SOURCE"]
           ledger = work / "ed-real" / "ledger" / "ed-real-compared-hashes"
           seen = set()
           if ledger.is_file():
-              seen = {line.strip() for line in ledger.read_text().splitlines() if line.strip()}
+              rows = (line.split() for line in ledger.read_text().splitlines())
+              seen = {row[0] for row in rows if row[1:] == [port]}
+          # darkcomb diff works on plain hashes. The saved list has the port behind each one.
+          (ledger.parent / "this-port").write_text("".join(f"{digest}\n" for digest in sorted(seen)))
+          ledger.write_text("".join(f"{digest} {port}\n" for digest in sorted(seen)))
           total = picked = 0
           for path in sorted((work / "corpus").iterdir()):
               if not path.is_file():
@@ -1407,11 +1422,12 @@ jobs:
           # Real apply with a recording fake ed; the ledger copy is separate from the dry-run ledger.
           if ! docker run --rm --network=none "${mounts[@]}" \
             compare-image python3 -m darkcomb diff patch /work/ed-real/slice --corpus --ed-real \
-            --ledger /work/ed-real/ledger/ed-real-compared-hashes --divergences /work/ed-real/divergences --jobs 4 \
+            --ledger /work/ed-real/ledger/this-port --divergences /work/ed-real/divergences --jobs 4 \
             > "$work/ed-real/report.json"; then
             echo "ed real shard $SHARD: darkcomb diff --ed-real failed" >&2
             exit 1
           fi
+          sed "s/$/ $PORT_SOURCE/" "$work/ed-real/ledger/this-port" > "$work/ed-real/ledger/ed-real-compared-hashes"
           python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("ed real shard " + sys.argv[2] + ": compared " + str(r.get("compared")) + ", divergences " + str(r.get("divergences")))' "$work/ed-real/report.json" "$SHARD"
 
       - name: Save this compare shard to the private repo
@@ -1469,9 +1485,8 @@ jobs:
       FUZZ_TOOL: ${{ needs.plan.outputs.tool }}
       CORPUS_REPO: ${{ needs.plan.outputs.corpus_repo }}
       HAS_CORPUS_TOKEN: ${{ (secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN) != '' }}
-      # The patch-rs commit darkcomb's cargo-fuzz engine pins (darkcomb #121). GitHub's bee-hive-oss/patch-rs
-      # holds the same fuzz/ tree under other commit ids, so a missing pin falls back to GitHub main
-      # only when its fuzz/ tree is the pinned tree.
+      # The pinned fuzz/ tree is what darkcomb was checked with (darkcomb #121). GitHub main is fuzzed as long
+      # as it still has that tree, so fixes and new code in src/ are tested. The commit is the fallback.
       PATCH_RS_FUZZ_PIN: 13fcdb16c70f1047900a26d989a42b32ba2680bd
       PATCH_RS_FUZZ_TREE: ebcc3798dd1e2fc28959c79167a5c44c7d719491
       CARGO_FUZZ_VERSION: "0.13.2"
@@ -1540,16 +1555,16 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/patch-rs"
           git clone -q https://github.com/bee-hive-oss/patch-rs "$src"
-          if git -C "$src" cat-file -e "$PATCH_RS_FUZZ_PIN^{commit}" 2>/dev/null; then
+          commit=$(git -C "$src" rev-parse HEAD)
+          tree=$(git -C "$src" rev-parse "HEAD:fuzz" 2>/dev/null || true)
+          if [ "$tree" = "$PATCH_RS_FUZZ_TREE" ]; then
+            echo "patch-rs: GitHub main, its fuzz/ tree is the pinned one"
+          elif git -C "$src" cat-file -e "$PATCH_RS_FUZZ_PIN^{commit}" 2>/dev/null; then
+            echo "patch-rs: GitHub main has another fuzz/ tree; fuzzing the older pin"
             commit=$PATCH_RS_FUZZ_PIN
           else
-            commit=$(git -C "$src" rev-parse HEAD)
-            tree=$(git -C "$src" rev-parse "HEAD:fuzz" 2>/dev/null || true)
-            if [ "$tree" != "$PATCH_RS_FUZZ_TREE" ]; then
-              echo "patch-rs fuzz pin $PATCH_RS_FUZZ_PIN is not on GitHub and GitHub main's fuzz/ tree differs; not fuzzing" >&2
-              exit 1
-            fi
-            echo "patch-rs fuzz pin is not on GitHub; GitHub main has the same fuzz/ tree"
+            echo "patch-rs fuzz pin $PATCH_RS_FUZZ_PIN is not on GitHub and GitHub main's fuzz/ tree differs; not fuzzing" >&2
+            exit 1
           fi
           git -C "$src" checkout -q --detach "$commit"
           test -f "$src/fuzz/fuzz_targets/patch.rs"
@@ -2134,8 +2149,9 @@ jobs:
               [ -e "$dest/divergences/$(basename "$f")" ] || cp "$f" "$dest/divergences/"
             done < <(find "$work/divergences" -type f -print0)
           fi
+          # Each saved list starts with main's lines for the port it compared, so older ports drop out here.
           if [ -n "$(find "$work/ledgers" -type f -print -quit 2>/dev/null)" ]; then
-            { cat "$work/ledgers"/*; if [ -f "$dest/compared-hashes" ]; then cat "$dest/compared-hashes"; fi; } | sed '/^$/d' | sort -u > "$dest/compared-hashes.new"
+            sort -u "$work/ledgers"/* > "$dest/compared-hashes.new"
             mv "$dest/compared-hashes.new" "$dest/compared-hashes"
           fi
           if [ -d "$work/ed-real-divergences" ]; then
@@ -2146,7 +2162,7 @@ jobs:
             done < <(find "$work/ed-real-divergences" -type f -print0)
           fi
           if [ -d "$work/ed-real-ledgers" ] && [ -n "$(find "$work/ed-real-ledgers" -type f -print -quit)" ]; then
-            { cat "$work/ed-real-ledgers"/*; if [ -f "$dest/ed-real-compared-hashes" ]; then cat "$dest/ed-real-compared-hashes"; fi; } | sed '/^$/d' | sort -u > "$dest/ed-real-compared-hashes.new"
+            sort -u "$work/ed-real-ledgers"/* > "$dest/ed-real-compared-hashes.new"
             mv "$dest/ed-real-compared-hashes.new" "$dest/ed-real-compared-hashes"
           fi
           # Run log (darkcomb #125): one small record per run for this tool, appended to

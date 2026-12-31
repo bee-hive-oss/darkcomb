@@ -2283,7 +2283,8 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
           # fj-gh-sync #58: also fold unfolded triage saves of older runs, whose merge did not fold them.
-          git -C "$repo" fetch -q origin "+refs/fuzz/triage/*:refs/triage-all/*" || echo "no triage shard saves found"
+          # A pattern without a match is not an error, so a failed fetch must not pass for "nothing saved".
+          git -C "$repo" fetch -q origin "+refs/fuzz/triage/*:refs/triage-all/*"
           shards=0
           older=0
           folded=()
@@ -2947,24 +2948,31 @@ jobs:
           chmod +x "$bin"
           export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0:symbolize=1"
           export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:symbolize=1"
-          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard "$SHARD/$TRIAGE_SHARDS" --timeout 5
           out="$repo/targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
-          [ -d "$out" ] || { echo "triage shard $SHARD: nothing written"; exit 0; }
           b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          git -C "$repo" add -f -- "targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
-          tree=$(git -C "$repo" write-tree)
-          git -C "$repo" reset -q
-          commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
-            commit-tree "$tree" -m "triage shard $SHARD run $GITHUB_RUN_ID")
-          git -C "$repo" push -q --force origin "$commit:refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/shard-$SHARD"
-          echo "triage shard $SHARD/$TRIAGE_SHARDS saved to the private repo"
+          # Save after every batch, like the triage shards: hours of replays must not hang on the last one.
+          log="$RUNNER_TEMP/triage-batch.log"
+          remaining=1
+          while [ "$remaining" != 0 ]; do
+            PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard "$SHARD/$TRIAGE_SHARDS" --timeout 5 --batch-size 250 --memory-mb 2048 | tee "$log"
+            remaining=$(sed -n 's/.*remaining \([0-9][0-9]*\).*/\1/p' "$log" | tail -n 1)
+            [ -n "$remaining" ] || { echo "triage shard $SHARD: no remaining count in the batch output" >&2; exit 1; }
+            git -C "$repo" add -f -- "$out"
+            tree=$(git -C "$repo" write-tree)
+            git -C "$repo" reset -q
+            commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit-tree "$tree" -m "triage shard $SHARD run $GITHUB_RUN_ID")
+            git -C "$repo" push -q --force origin "$commit:refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/shard-$SHARD"
+            echo "triage shard $SHARD/$TRIAGE_SHARDS saved to the private repo, remaining $remaining"
+          done
 
   triage-merge:
     needs: [plan, triage-backfill]
-    if: ${{ !cancelled() && needs.plan.outputs.backfill == 'true' && needs.triage-backfill.result == 'success' }}
+    # Not only on success: a shard that ran into its limit has saved the batches it finished.
+    if: ${{ !cancelled() && needs.plan.outputs.backfill == 'true' && needs.triage-backfill.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -3011,7 +3019,8 @@ jobs:
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          git -C "$repo" fetch -q origin "+refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/*:refs/triage/*" || echo "no triage shard saves found"
+          # A pattern without a match is not an error, so a failed fetch must not pass for "nothing saved".
+          git -C "$repo" fetch -q origin "+refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/*:refs/triage/*"
           shards=0
           for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/triage/); do
             git -C "$repo" checkout -q "$ref" -- "targets/$FUZZ_TOOL/triage/shards" || true

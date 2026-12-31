@@ -66,7 +66,14 @@ BUCKET_FILES = ("repro", "trace.txt", "meta.json", "command.txt", "rust-trace.tx
 TOP_FRAMES = 3
 _SHARD = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 _SKIP_FRAME = ("__interceptor_", "__asan", "__sanitizer", "__ubsan", "__libc_", "_start")
-_SKIP_WHERE = ("libasan", "libclang_rt", "compiler-rt", "sanitizer_common", "libc.so")
+_SKIP_WHERE = (
+    "libasan",
+    "libclang_rt",
+    "compiler-rt",
+    "libsanitizer",
+    "sanitizer_common",
+    "libc.so",
+)
 _FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+in\s+(\S+)\s+(\S+)")
 _BARE_FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+\(([^)+]+)\+(0x[0-9a-f]+)\)")
 
@@ -109,21 +116,24 @@ def _norm_frame(func: str, where: str) -> str:
 
 
 def top_frames(output: str, limit: int = TOP_FRAMES) -> tuple[str, ...]:
+    """The top frames with a source line, else the top frames of all."""
     frames: list[str] = []
+    modules: list[str] = []
     for line in output.splitlines():
         frame = _FRAME.match(line)
         if frame:
             func, where = frame.groups()
             if func.startswith(_SKIP_FRAME) or any(b in where for b in _SKIP_WHERE):
                 continue
-            frames.append(_norm_frame(func, where))
+            kept = modules if where.startswith("(") else frames
+            kept.append(_norm_frame(func, where))
         else:
             bare = _BARE_FRAME.match(line)
             if bare and not any(b in bare.group(1) for b in _SKIP_WHERE):
-                frames.append(f"{os.path.basename(bare.group(1))}+{bare.group(2)}")
+                modules.append(f"{os.path.basename(bare.group(1))}+{bare.group(2)}")
         if len(frames) >= limit:
             break
-    return tuple(frames)
+    return tuple((frames or modules)[:limit])
 
 
 def slug(text: str) -> str:

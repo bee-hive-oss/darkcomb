@@ -34,8 +34,9 @@ name: Fuzz
 # the cmin'd union through the coverage build, commits the cmin'd corpus, the new crash files, the
 # coverage snapshot and any new coverage findings to main, keeps one single-commit state ref per shard at
 # refs/fuzz/state/<tool>/shard-<N> (outside main's history, so main stays small), and deletes the run's refs.
-# After publishing, the merge job also deletes leftover run refs of older runs (cancelled runs, failed
-# merges): every refs/fuzz/<run>/... ref whose run is not this run and is older than the newest 3 run ids.
+# The merge job also folds in what up to 5 older runs left in their refs (cancelled runs, failed merges) and
+# deletes those refs after publishing. Then it deletes what is still left of older runs: every
+# refs/fuzz/<run>/... ref whose run is not this run and is older than the newest 3 run ids.
 # refs/fuzz/state/* and main are never touched, and that cleanup never blocks the chain.
 # If the replay script or coverage image is missing, or replay fails, corpus and crashes are still
 # published and the previous coverage snapshot is left as-is.
@@ -1328,6 +1329,7 @@ jobs:
           PY
 
       - name: Compare GNU and the port on this shard
+        id: dry_run
         if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
@@ -1382,6 +1384,7 @@ jobs:
           PY
 
       - name: Real-run ed check of GNU and the port on this shard
+        id: ed_real
         if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
@@ -1414,9 +1417,11 @@ jobs:
           fi
           python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("ed real shard " + sys.argv[2] + ": compared " + str(r.get("compared")) + ", divergences " + str(r.get("divergences")))' "$work/ed-real/report.json" "$SHARD"
 
+      # The dry-run results are complete without the ed check, so a failure there does not drop them.
       - name: Save this compare shard to the private repo
-        if: env.HAS_CORPUS_TOKEN == 'true'
+        if: ${{ always() && steps.dry_run.outcome == 'success' }}
         env:
+          ED_REAL: ${{ steps.ed_real.outcome }}
           CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
           set -euo pipefail
@@ -1431,11 +1436,11 @@ jobs:
           mkdir -p "$push/divergences" "$push/ledger" "$push/slice"
           if [ -d "$work/divergences" ]; then cp -a "$work/divergences/." "$push/divergences/"; fi
           if [ -f "$work/ledger/compared-hashes" ]; then cp "$work/ledger/compared-hashes" "$push/ledger/"; fi
-          if [ -d "$work/ed-real/divergences" ]; then
+          if [ "$ED_REAL" = success ] && [ -d "$work/ed-real/divergences" ]; then
             mkdir -p "$push/ed-real-divergences"
             cp -a "$work/ed-real/divergences/." "$push/ed-real-divergences/"
           fi
-          if [ -f "$work/ed-real/ledger/ed-real-compared-hashes" ]; then
+          if [ "$ED_REAL" = success ] && [ -f "$work/ed-real/ledger/ed-real-compared-hashes" ]; then
             cp "$work/ed-real/ledger/ed-real-compared-hashes" "$push/ledger/"
           fi
           cp -a "$work/slice/." "$push/slice/"
@@ -1729,44 +1734,73 @@ jobs:
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          git -C "$repo" fetch -q origin "+refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/*:refs/runs/*" || echo "no shard saves found"
+          # Older runs too: a cancelled run or a failed merge left its finds only in its refs. With more than
+          # 5 of them folding in does not seem to work (too large, or one bad save), so this run goes alone and
+          # the cleanup below keeps the newest 3 for the next merge. That way they cannot block every night.
+          # A pattern without a match is not an error, so a failed fetch must not pass for "nothing saved".
+          fetched=0
+          for try in 1 2 3; do
+            if refs=$(git -C "$repo" ls-remote origin "refs/fuzz/*"); then
+              runs=$(awk -F/ -v tool="$FUZZ_TOOL" -v me="$GITHUB_RUN_ID" \
+                '$3 ~ /^[0-9]+$/ && $3 != me && $4 == tool {print $3}' <<< "$refs" | sort -nu)
+              waiting=$(wc -w <<< "$runs")
+              if [ "$waiting" -gt 5 ]; then runs=""; fi
+              specs=()
+              for run in $GITHUB_RUN_ID $runs; do
+                specs+=("+refs/fuzz/$run/$FUZZ_TOOL/*:refs/runs/$run/$FUZZ_TOOL/*")
+              done
+              if git -C "$repo" fetch -q --depth=1 origin "${specs[@]}"; then fetched=1; break; fi
+            fi
+            sleep $((try * 10))
+          done
+          [ "$fetched" = 1 ] || { echo "could not fetch the shard saves; a later merge folds them in" >&2; exit 1; }
+          echo "older runs with saves: $waiting; folded in: $(wc -w <<< "$runs")"
           saves=0
           compares=0
+          older=0
           for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/runs/); do
-            name=${ref#refs/runs/}
+            rest=${ref#refs/runs/}
+            run=${rest%%/*}
+            name=${rest#"$run/$FUZZ_TOOL/"}
+            from=$name
+            if [ "$run" != "$GITHUB_RUN_ID" ]; then
+              # Files are named by content, so all older runs share one folder and cost its space once.
+              from=older
+              older=$((older + 1))
+            fi
             case $name in compare-[0-9]*)
-              mkdir -p "$work/divergences/$name"
+              mkdir -p "$work/divergences/$from"
               if git -C "$repo" cat-file -e "$ref:divergences" 2>/dev/null; then
-                git -C "$repo" archive "$ref" divergences | tar -x -C "$work/divergences/$name" --strip-components=1
+                git -C "$repo" archive "$ref" divergences | tar -x -C "$work/divergences/$from" --strip-components=1
               fi
               if git -C "$repo" cat-file -e "$ref:ledger/compared-hashes" 2>/dev/null; then
-                git -C "$repo" show "$ref:ledger/compared-hashes" > "$work/ledgers/$name"
+                git -C "$repo" show "$ref:ledger/compared-hashes" > "$work/ledgers/$run-$name"
               fi
               if [ -n "$(git -C "$repo" ls-tree --name-only "$ref" ed-real-divergences)" ]; then
-                mkdir -p "$work/ed-real-divergences/$name"
-                git -C "$repo" archive "$ref" ed-real-divergences | tar -x -C "$work/ed-real-divergences/$name" --strip-components=1
+                mkdir -p "$work/ed-real-divergences/$from"
+                git -C "$repo" archive "$ref" ed-real-divergences | tar -x -C "$work/ed-real-divergences/$from" --strip-components=1
               fi
               if [ -n "$(git -C "$repo" ls-tree --name-only "$ref" ledger/ed-real-compared-hashes)" ]; then
                 mkdir -p "$work/ed-real-ledgers"
-                git -C "$repo" show "$ref:ledger/ed-real-compared-hashes" > "$work/ed-real-ledgers/$name"
+                git -C "$repo" show "$ref:ledger/ed-real-compared-hashes" > "$work/ed-real-ledgers/$run-$name"
               fi
               compares=$((compares + 1))
               continue ;;
             esac
             case $name in shard-[0-9]*|c-[0-9]*|rust-[0-9]*) ;; *) continue ;; esac
-            mkdir -p "$work/shards/$name" "$work/shard-crashes/$name"
+            mkdir -p "$work/shards/$from" "$work/shard-crashes/$from"
             if git -C "$repo" cat-file -e "$ref:corpus" 2>/dev/null; then
-              git -C "$repo" archive "$ref" corpus | tar -x -C "$work/shards/$name" --strip-components=1
+              git -C "$repo" archive "$ref" corpus | tar -x -C "$work/shards/$from" --strip-components=1
             fi
             if git -C "$repo" cat-file -e "$ref:crashes" 2>/dev/null; then
-              git -C "$repo" archive "$ref" crashes | tar -x -C "$work/shard-crashes/$name" --strip-components=1
+              git -C "$repo" archive "$ref" crashes | tar -x -C "$work/shard-crashes/$from" --strip-components=1
             fi
-            if git -C "$repo" cat-file -e "$ref:state/state.tar.gz" 2>/dev/null; then
+            if [ "$from" != older ] && git -C "$repo" cat-file -e "$ref:state/state.tar.gz" 2>/dev/null; then
               git -C "$repo" show "$ref:state/state.tar.gz" > "$work/states/$name.tar.gz"
             fi
             saves=$((saves + 1))
           done
-          echo "shard saves: $saves (C and Rust); compare saves: $compares; private corpus files before: $(find "$work/prev" -type f | wc -l)"
+          echo "shard saves: $saves (C and Rust); compare saves: $compares; from older runs: $older; private corpus files before: $(find "$work/prev" -type f | wc -l)"
 
       - name: Download the piece summaries
         continue-on-error: true
@@ -1976,6 +2010,7 @@ jobs:
           fi
 
       - name: Shrink the saved copy with cmin
+        id: shrink
         if: env.HAS_CORPUS_TOKEN == 'true'
         run: |
           set -euo pipefail
@@ -2009,7 +2044,8 @@ jobs:
             skip "no cmin'd corpus to replay"
           fi
           set +e
-          timeout 10m docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+          # --init: a shell as the container's first process ignores the signal that timeout sends.
+          timeout -k 30 10m docker run --rm --init --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -e REPLAY_TIMEOUT=2 \
             -v "$GITHUB_WORKSPACE:/repo:ro" -v "$work/save:/corpus:ro" -v "$work/coverage-out:/out" \
             coverage-image sh "/repo/$replay" /corpus /out
@@ -2043,8 +2079,9 @@ jobs:
           fi
           exit 0
 
+      # A failed coverage report fails the job, but it must not hold back what the shards found.
       - name: Publish to the private repo
-        if: env.HAS_CORPUS_TOKEN == 'true'
+        if: ${{ !cancelled() && steps.shrink.outcome == 'success' }}
         env:
           CORPUS_TOKEN: ${{ secrets.FUZZ_CORPUS_TOKEN || secrets.DARKCOMB_CORPUS_TOKEN }}
         run: |
@@ -2267,7 +2304,7 @@ jobs:
             git -C "$repo" push -q --force origin "$commit:refs/fuzz/state/$FUZZ_TOOL/$name"
           done
           for ref in $(git -C "$repo" for-each-ref --format='%(refname)' refs/runs/); do
-            git -C "$repo" push -q origin --delete "refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/${ref#refs/runs/}" || true
+            git -C "$repo" push -q origin --delete "refs/fuzz/${ref#refs/runs/}" || true
           done
           echo "state refs: $(find "$work/states" -name '*.tar.gz' | wc -l)"
 

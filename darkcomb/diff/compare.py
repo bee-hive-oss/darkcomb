@@ -97,6 +97,12 @@ def differences(gnu: dict[str, Any], port: dict[str, Any]) -> list[str]:
         found.append("stderr")
     if _files_differ(left["files"], right["files"]):
         found.append("files")
+    # A file that only one side wrote is already in "files".
+    modes = [run.get("modes", {}) for run in (gnu, port)]
+    if any(modes[0][name] != modes[1][name] for name in modes[0].keys() & modes[1].keys()):
+        found.append("modes")
+    if modes[0].keys() - set(gnu["files"]) != modes[1].keys() - set(port["files"]):
+        found.append("empty folders")
     return found
 
 

@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -178,6 +179,7 @@ def _run_binary(binary: str, plan: Plan, timeout: float) -> dict[str, Any]:
             "exit_code": code,
             "stdout": stdout,
             "stderr": stderr,
+            "modes": file_modes(work),
             "files": _snapshot(work),
         }
     finally:
@@ -225,6 +227,15 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         return
+
+
+def file_modes(work: Path) -> dict[str, str]:
+    """Permission bits of every file and every empty folder."""
+    return {
+        path.relative_to(work).as_posix(): oct(stat.S_IMODE(path.stat().st_mode))
+        for path in work.rglob("*")
+        if not path.is_symlink() and not (path.is_dir() and any(path.iterdir()))
+    }
 
 
 def _snapshot(work: Path) -> dict[str, bytes]:

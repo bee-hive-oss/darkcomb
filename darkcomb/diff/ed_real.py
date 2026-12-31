@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from darkcomb.config import load_target, require_role, string_map, text_setting
+from darkcomb.diff import runner
 from darkcomb.diff.compare import (
     clustered_drafts,
     differences,
@@ -323,6 +324,7 @@ def run_side(
             "stdout": stdout,
             "stderr": stderr,
             "files": files,
+            "modes": runner.file_modes(work),
             "ed_log": record,
             "outside": outside,
         }

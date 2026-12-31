@@ -221,6 +221,8 @@ afl_in() {
 
 # Add caller seeds that no queue holds yet as OUT/afl/foreign/queue/id:N.
 # The folder only grows, so AFL's sync position for it stays valid.
+# OUT/afl can be a link onto the ramdisk, and find does not follow a link
+# it is given unless -H is set.
 stage_foreign() {
 	out=$1
 	seeds=$2
@@ -228,7 +230,7 @@ stage_foreign() {
 	dir=$out/afl/foreign/queue
 	mkdir -p "$dir"
 	known=$out/afl/.known-hashes
-	find "$out/afl" -path '*/queue/id:*' -type f -exec sha256sum {} + 2>/dev/null \
+	find -H "$out/afl" -path '*/queue/id:*' -type f -exec sha256sum {} + 2>/dev/null \
 		| cut -c1-64 | sort -u > "$known"
 	next=$(find "$dir" -maxdepth 1 -type f -name 'id:*' | wc -l | tr -d ' ')
 	added=0
@@ -252,14 +254,14 @@ stage_foreign() {
 # carried-over inputs as new coverage (#169).
 snapshot_cov() {
 	out=$1
-	find "$out/afl" -path '*/queue/*' -type f -name '*+cov*' -printf '%p\n' 2>/dev/null 		| sort > "$out/.cov-before" || : > "$out/.cov-before"
+	find -H "$out/afl" -path '*/queue/*' -type f -name '*+cov*' -printf '%p\n' 2>/dev/null 		| sort > "$out/.cov-before" || : > "$out/.cov-before"
 }
 
 # Count +cov queue files that were not present at the start of this piece.
 count_new_cov() {
 	out=$1
 	now=$(mktemp)
-	find "$out/afl" -path '*/queue/*' -type f -name '*+cov*' -printf '%p\n' 2>/dev/null 		| sort > "$now" || : > "$now"
+	find -H "$out/afl" -path '*/queue/*' -type f -name '*+cov*' -printf '%p\n' 2>/dev/null 		| sort > "$now" || : > "$now"
 	if [ -f "$out/.cov-before" ]; then
 		comm -13 "$out/.cov-before" "$now" | wc -l | tr -d ' '
 	else
@@ -305,7 +307,7 @@ reset_bloated_state() {
 	biggest=0
 	biggest_name=""
 	if [ -d "$out/afl" ]; then
-		queues=$(find "$out/afl" -path '*/queue/id:*' -type f 2>/dev/null | wc -l | tr -d ' ')
+		queues=$(find -H "$out/afl" -path '*/queue/id:*' -type f 2>/dev/null | wc -l | tr -d ' ')
 		for dir in "$out/afl"/*; do
 			[ -d "$dir/queue" ] || continue
 			name=$(basename "$dir")
@@ -1045,6 +1047,8 @@ else
 	else
 		rm -rf "$OUT/afl"
 	fi
+	# Dropping the state also drops the ramdisk link, so make a fresh one.
+	prepare_ramdisk "$OUT" "$SHARD" "${FUZZ_SHM:-/dev/shm}"
 	echo "resume: no saved AFL state, starting from seeds"
 fi
 snapshot_cov "$OUT"

@@ -58,6 +58,11 @@ from darkcomb.guard import require_actions
 from darkcomb.shrink.shrink import shrink
 
 SCHEMA = "darkcomb.crash-triage.v1"
+# `docker exec` says this and exits 1, 126 or 127 when it could not start the binary.
+_NOT_STARTED = re.compile(
+    r"Error response from daemon|OCI runtime exec failed|error during connect"
+    r"|Cannot connect to the Docker daemon"
+)
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_MAX_CALLS = 300
 DEFAULT_UPSTREAM_VERSION = "2.8.1"
@@ -684,6 +689,7 @@ def triage_shard(
     notes: list[tuple[str, str, str, str]] = []
     best: dict[str, tuple[bytes, Replay, str, tuple[str, ...]]] = {}
     seen: set[str] = set()
+    not_started = 0
     for name, path in list_inputs(corpus, tool):
         data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
@@ -703,6 +709,10 @@ def triage_shard(
             continue
         args = read_args(path.with_name(path.name + ".argv"))
         result = run(data, args)
+        if result.kind == "no-repro" and _NOT_STARTED.match(result.output):
+            # Nothing is known about this input, so the next run tries it again.
+            not_started += 1
+            continue
         counts["replayed"] += 1
         signature = result.signature
         if result.kind == "hang":
@@ -747,8 +757,10 @@ def triage_shard(
             prev = best.get(signature)
             if prev is None or len(data) < len(prev[0]):
                 best[signature] = (data, result, digest, args)
-    if rows and check is not None:
+    if (rows or not_started) and check is not None:
         check()
+    if not_started:
+        counts["not_started"] = not_started
     for signature, (data, result, digest, args) in sorted(best.items()):
         if (triage_dir / signature).is_dir() or (out / signature).is_dir():
             # A bucket already exists here or in this shard's folder: do not minimize again.

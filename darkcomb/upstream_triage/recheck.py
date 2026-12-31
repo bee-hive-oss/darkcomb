@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,19 @@ DRAFT_NAME = "upstream_report.md"
 def _exit2(message: str) -> None:
     print(message, file=sys.stderr)
     raise SystemExit(2)
+
+
+def _require_start(binary: Path) -> None:
+    """A build that cannot start, say without a library, would look like a fix upstream."""
+    try:
+        done = subprocess.run(
+            [binary.resolve(), "--version"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _exit2(f"binary does not start: {exc}")
+    if done.returncode in (126, 127):
+        _exit2(f"binary does not start: {done.stderr.decode('utf-8', 'replace').strip()}")
 
 
 def _head_commit(args) -> str:
@@ -196,6 +210,8 @@ def run_upstream_triage(args) -> int:
     release = Path(args.release_binary).expanduser() if args.release_binary else None
     if release is None or not release.is_file() or not os.access(release, os.X_OK):
         _exit2(f"release binary not found: {args.release_binary}")
+    for path in (release, head):
+        _require_start(path)
     head_commit = _head_commit(args)
     if not head_commit:
         _exit2("head commit not given: pass --head-commit or --head-commit-file")

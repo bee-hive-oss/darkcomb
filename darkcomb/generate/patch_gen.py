@@ -38,7 +38,10 @@ def _plan(seed: int, count: int, spots: list[tuple[str, int]] | None) -> list[st
     for name, weight in zip(THEMES, weights, strict=True):
         wheel.extend([name] * weight)
     start = seed % len(wheel)
-    return [wheel[(start + index) % len(wheel)] for index in range(count)]
+    # A ranked list gives a wheel of thousands. Step across all of it, or a
+    # short run stays inside one theme.
+    step = max(1, len(wheel) // max(count, 1)) if spots else 1
+    return [wheel[(start + index * step) % len(wheel)] for index in range(count)]
 
 
 def _render(theme: str, seed: int, index: int) -> bytes:

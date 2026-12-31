@@ -1,9 +1,10 @@
 """Savannah bug list for GNU patch. Subject, date, and link only.
 
 The tracker has hung before, so this source is optional. One fetch, ten
-seconds, and any failure writes ``status: unreachable`` with an empty report
-list and exits 0. A failure here never blocks a run. This package is not a
-``history`` source, so ``source_names()`` stays ``["git"]``.
+seconds, and any failure exits 0. It leaves a stored file alone, and writes
+``status: unreachable`` with an empty report list when there is none. A
+failure here never blocks a run. This package is not a ``history`` source,
+so ``source_names()`` stays ``["git"]``.
 """
 
 from __future__ import annotations
@@ -60,9 +61,12 @@ def run(root: Path, target: str, fetch=None) -> int:
     except _READ_ERRORS:
         drafts = []
         status = "unreachable"
+    output = root / "results" / target / "history-savannah.json"
+    if status == "unreachable" and output.is_file():
+        print("savannah: unreachable, stored reports kept", flush=True)
+        return 0
     document = build_document(spots, status, drafts)
     _refuse_personal_data(document)
-    output = root / "results" / target / "history-savannah.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     print(

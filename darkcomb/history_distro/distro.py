@@ -2,8 +2,8 @@
 
 Parsers take the tracker payload as text and return reports. The network
 fetch is one function with a timeout. A tracker that cannot be reached is
-recorded as unreachable and the other three still run. No names or
-addresses are stored. This package is not a ``history`` source, so
+recorded as unreachable, keeps its stored reports, and the other three still
+run. No names or addresses are stored. This package is not a ``history`` source, so
 ``source_names()`` stays ``["git"]``.
 """
 
@@ -14,6 +14,8 @@ import re
 from html import unescape
 from pathlib import Path
 from typing import Any
+
+from darkcomb.history.keep import keep_unread
 
 SCHEMA = "darkcomb.history-distro.v1"
 # A timeout, a transport error, or a payload we cannot parse.
@@ -70,8 +72,11 @@ def run(root: Path, target: str) -> int:
         raise SystemExit(f"missing {spots_path}")
     spots = json.loads(spots_path.read_text(encoding="utf-8"))["spots"]
     document = collect(spots, fetch_text, verbose=True)
-    _refuse_personal_data(document)
     output = root / "results" / target / "history-distro.json"
+    keep_unread(
+        document, output, sources="trackers", items="reports", owner="tracker", flag="reported"
+    )
+    _refuse_personal_data(document)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     reports = document["reports"]
@@ -113,6 +118,9 @@ def collect(spots: list[dict[str, Any]], fetch, *, verbose: bool = False) -> dic
         statuses.append({"name": name, "status": "ok"})
         for index, draft in enumerate(parsed, start=1):
             drafts.append(_with_body(draft, fetch))
+            if "text" not in drafts[-1]:
+                # Its file and function names may be in the text we could not read.
+                statuses[-1]["status"] = "partial"
             if verbose and index % 25 == 0:
                 print(f"distro: {name} {index}/{len(parsed)}", flush=True)
         if verbose:
@@ -312,7 +320,7 @@ def _with_body(draft: dict[str, Any], fetch) -> dict[str, Any]:
         try:
             extra = _body_text(draft.get("body_kind") or "", fetch(body_url))
         except _READ_ERRORS:
-            extra = ""
+            return dict(draft)
         if extra:
             text = text + "\n" + extra
     copy = dict(draft)

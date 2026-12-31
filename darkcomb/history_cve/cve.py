@@ -1,8 +1,8 @@
 """NVD and OSV records for GNU patch. CVE id, date, source, and link only.
 
 Parsers take JSON text and return records. The fetch is one function with a
-timeout. A source that cannot be reached is recorded as unreachable and the
-other still runs. Descriptions are used to match file and function names,
+timeout. A source that cannot be reached is recorded as unreachable, keeps its
+stored records, and the other still runs. Descriptions are used to match file and function names,
 then dropped. This package is not a ``history`` source, so ``source_names()``
 stays ``["git"]``.
 """
@@ -13,6 +13,8 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+
+from darkcomb.history.keep import keep_unread
 
 SCHEMA = "darkcomb.history-cve.v1"
 TIMEOUT = 20.0
@@ -63,8 +65,16 @@ def run(root: Path, target: str) -> int:
     spots = json.loads(spots_path.read_text(encoding="utf-8"))["spots"]
     history = json.loads(history_path.read_text(encoding="utf-8"))["spots"]
     document = collect(spots, history, fetch_text, verbose=True)
-    _refuse_personal_data(document)
     output = root / "results" / target / "history-cve.json"
+    keep_unread(
+        document,
+        output,
+        sources="sources",
+        items="records",
+        owner="source",
+        flag="security_reported",
+    )
+    _refuse_personal_data(document)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     records = document["records"]

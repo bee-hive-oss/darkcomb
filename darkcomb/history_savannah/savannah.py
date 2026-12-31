@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from html import unescape
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ TIMEOUT = 10.0
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 LINE_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9_./-]+\.c):(\d+)\b")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-_READ_ERRORS = (OSError, ValueError, TypeError, KeyError)
+_READ_ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError)
 URL = "https://savannah.gnu.org/bugs/?group=patch&func=browse&set=open"
 SKIP_FUNCTIONS = {
     "strcmp",

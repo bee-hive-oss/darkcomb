@@ -57,7 +57,11 @@ def starting_corpus(previous: dict[str, bytes], seeds: dict[str, bytes]) -> dict
 
 
 def collect_queue(root: Path) -> dict[str, bytes]:
-    """Files from AFL ``queue`` directories under ``root``."""
+    """Files from AFL ``queue`` directories under ``root``.
+
+    Two instances use the same names for different inputs, so a name that is
+    taken by other bytes gets the content hash as well.
+    """
     if not isinstance(root, Path):
         raise TypeError("root must be a Path")
     found: dict[str, bytes] = {}
@@ -69,8 +73,8 @@ def collect_queue(root: Path) -> dict[str, bytes]:
     folders.extend(path for path in root.rglob("queue") if path.is_dir())
     for folder in folders:
         for name, data in load_files(folder).items():
-            if name not in found:
-                found[name] = data
+            if found.setdefault(name, data) != data:
+                found[f"{name},{content_hash(data)}"] = data
     return found
 
 

@@ -45,6 +45,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from darkcomb import repo_root
+from darkcomb.config import ConfigError, load_target
 from darkcomb.crashes import memory
 from darkcomb.crashes.triage import (
     MAX_INPUT,
@@ -53,6 +55,7 @@ from darkcomb.crashes.triage import (
     legacy_tool_dir,
     refuse_inside_repo,
 )
+from darkcomb.diff.corpus import seed_originals
 from darkcomb.guard import require_actions
 from darkcomb.shrink.shrink import shrink
 
@@ -83,6 +86,27 @@ class Replay(NamedTuple):
 
 
 Runner = Callable[[bytes, tuple[str, ...]], Replay]
+Originals = tuple[tuple[str, bytes], ...]
+
+
+def tool_originals(tool: str) -> Originals:
+    """The files the C fuzzer keeps beside its stdin, from the settings file."""
+    try:
+        stage = load_target(repo_root(), tool).get("stage", {})
+    except ConfigError:
+        return ()
+    relative = stage.get("originals", "")
+    if not relative or not (repo_root() / relative).is_dir():
+        return ()
+    return seed_originals(repo_root(), relative)
+
+
+def stage_originals(work: Path, originals: Originals) -> None:
+    """Fill a fresh replay directory. Without the files a hunk never applies."""
+    for name, data in originals:
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
 
 
 def parse_shard(text: str) -> tuple[int, int]:
@@ -294,6 +318,7 @@ def binary_runner(
     default_args: tuple[str, ...] = ("-p0",),
     memory_mb: int | None = None,
     *,
+    originals: Originals = (),
     wait: Callable[..., tuple[bytes | None, bytes | None]] | None = None,
     watch_factory: Callable[..., MemoryWatch] | None = None,
 ) -> Runner:
@@ -308,6 +333,7 @@ def binary_runner(
     def run(data: bytes, args: tuple[str, ...]) -> Replay:
         with tempfile.TemporaryDirectory(prefix="darkcomb-triage-") as tmp:
             work = Path(tmp)
+            stage_originals(work, originals)
             argv = [binary]
             for arg in args or default_args:
                 argv.append(
@@ -484,6 +510,7 @@ def afl_tmin(
     plain_binary: str | None,
     args: tuple[str, ...],
     timeout: float = DEFAULT_TMIN_TIMEOUT,
+    originals: Originals = (),
 ) -> bytes | None:
     """Minimize with afl-tmin on the plain binary, or None when that fails."""
     exe = shutil.which("afl-tmin")
@@ -492,6 +519,7 @@ def afl_tmin(
     plain = str(Path(plain_binary).expanduser().resolve())
     with tempfile.TemporaryDirectory(prefix="darkcomb-tmin-") as tmp:
         work = Path(tmp)
+        stage_originals(work, originals)
         src = work / "in.bin"
         dst = work / "out.bin"
         src.write_bytes(data)
@@ -539,6 +567,7 @@ def rust_replay(
     timeout: float,
     kind: str,
     memory_mb: int | None = None,
+    originals: Originals = (),
 ) -> tuple[bool | None, str | None]:
     """Replay on a debug Rust build: (reproduces, trace) or (None, None)."""
     if not rust_binary:
@@ -546,6 +575,7 @@ def rust_replay(
     binary = str(Path(rust_binary).expanduser().resolve())
     with tempfile.TemporaryDirectory(prefix="darkcomb-rust-") as tmp:
         work = Path(tmp)
+        stage_originals(work, originals)
         argv = [binary, *_resolved_args(args, work)]
         try:
             proc = subprocess.Popen(
@@ -626,6 +656,7 @@ def triage_shard(
     timeout: float = DEFAULT_TIMEOUT,
     batch_size: int | None = None,
     memory_mb: int | None = None,
+    originals: Originals = (),
 ) -> dict[str, int]:
     """Replay this shard's new inputs and write only this shard's files.
 
@@ -732,7 +763,7 @@ def triage_shard(
         existing = triage_dir / signature / "repro"
         small, final, minimizer = data, result, "none"
         if minimize:
-            tmin = afl_tmin(data, tmin_binary, args, tmin_timeout)
+            tmin = afl_tmin(data, tmin_binary, args, tmin_timeout, originals)
             kept = False
             if tmin is not None:
                 check = run(tmin, args)
@@ -764,7 +795,13 @@ def triage_shard(
         if existing.is_file() and existing.stat().st_size <= len(small):
             continue
         rust_ok, rust_text = rust_replay(
-            rust_binary, small, args, timeout, result.kind, memory_mb=memory_mb
+            rust_binary,
+            small,
+            args,
+            timeout,
+            result.kind,
+            memory_mb=memory_mb,
+            originals=originals,
         )
         bucket = out / signature
         bucket.mkdir(parents=True, exist_ok=True)
@@ -784,6 +821,7 @@ def triage_shard(
             "repro_sha256": hashlib.sha256(small).hexdigest(),
             "repro_size": len(small),
             "command": command_argv(args),
+            "originals": [name for name, _ in originals],
             "upstream_version": upstream_version,
             "kind": result.kind,
             "minimizer": minimizer,
@@ -859,8 +897,11 @@ def run_sanitize(args, run: Runner | None = None) -> int:
         raise SystemExit("--batch-size must be 1 or more")
     if memory_mb is not None and memory_mb < 1:
         raise SystemExit("--memory-mb must be 1 or more")
+    originals = tool_originals(tool)
     if run is None:
-        run = binary_runner(args.binary, args.timeout, memory_mb=memory_mb)
+        run = binary_runner(
+            args.binary, args.timeout, memory_mb=memory_mb, originals=originals
+        )
     counts = triage_shard(
         corpus,
         tool,
@@ -875,6 +916,7 @@ def run_sanitize(args, run: Runner | None = None) -> int:
         timeout=args.timeout,
         batch_size=batch_size,
         memory_mb=memory_mb,
+        originals=originals,
     )
     print(
         f"triage shard {shard[0]}/{shard[1]}: "

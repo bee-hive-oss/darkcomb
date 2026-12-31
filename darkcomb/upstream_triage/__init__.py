@@ -42,6 +42,9 @@ def register(subparsers) -> None:
         help='JSON {"<bucket signature>": [{"kind": "distro", "fails": true}, ...]}',
     )
     command.add_argument("--timeout", type=float, default=5.0, help="seconds per replay")
+    command.add_argument(
+        "--memory-mb", type=int, default=2048, help="resident memory limit in MiB for each replay"
+    )
     command.set_defaults(func=_run)
 
 

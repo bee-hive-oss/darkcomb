@@ -15,6 +15,7 @@ from darkcomb.crashes.sanitize import (
     hang_signature,
     is_known,
     load_known,
+    tool_originals,
     tool_root,
 )
 from darkcomb.crashes.triage import refuse_inside_repo
@@ -25,6 +26,7 @@ from darkcomb.guard import require_actions
 
 DRAFT_LINE = "DRAFT, NOT SENT. A person must review this first."
 DRAFT_NAME = "upstream_report.md"
+DEFAULT_MEMORY_MB = 2048  # as in the nightly triage that found the bucket
 
 
 def _exit2(message: str) -> None:
@@ -95,8 +97,8 @@ def _replay_signature(result, args: tuple[str, ...]) -> str:
 
 
 def _fails(result, kind: str, signature: str, args: tuple[str, ...], same_signature: bool) -> bool:
-    if kind == "hang":
-        return result.kind == "hang"
+    if kind in ("hang", "oom"):
+        return result.kind == kind
     if result.kind != "crash":
         return False
     return not (same_signature and _replay_signature(result, args) != signature)
@@ -205,8 +207,12 @@ def run_upstream_triage(args) -> int:
     triage_dir = root / "triage"
     refuse_inside_repo(triage_dir)
     known = load_known(root / "known.toml")
-    run_release = binary_runner(str(release), args.timeout)
-    run_head = binary_runner(str(head), args.timeout)
+    originals = tool_originals(tool)
+    limit = getattr(args, "memory_mb", DEFAULT_MEMORY_MB)
+    run_release, run_head = (
+        binary_runner(str(path), args.timeout, memory_mb=limit, originals=originals)
+        for path in (release, head)
+    )
 
     buckets = still = gated = drafts = 0
     for bucket in list_buckets(triage_dir):
@@ -223,7 +229,7 @@ def run_upstream_triage(args) -> int:
         buckets += 1
         signature = str(meta.get("signature") or bucket.name)
         kind = meta.get("kind")
-        if kind not in ("crash", "hang"):
+        if kind not in ("crash", "hang", "oom"):
             kind = "hang" if bucket.name.startswith("hang-") else "crash"
         data = repro_path.read_bytes()
         replay_args = bucket_args(bucket, meta)

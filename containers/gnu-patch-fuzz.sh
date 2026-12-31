@@ -27,7 +27,8 @@
 # replaces getrandom with a fixed sequence that restarts in each child.
 # GNU patch names temp files from getrandom, and the retry loop's hit count
 # changes between execs of one input. A fixed sequence keeps that path stable.
-# OUT/afl-argv/<name> records the cwd and the patch command, and that
+# OUT/afl-argv/<name> records the cwd and the patch command, with {out} and
+# {rej} left as written so a replay can fill in its own files, and that
 # file is copied next to each crash and hang. The dictionary is
 # containers/gnu-patch.dict plus containers/gnu-patch-seeds/dict/names.dict.
 # See results/patch/afl-stability.md.
@@ -593,6 +594,7 @@ setup_instance() {
 	inst_preload=""
 	inst_out=""
 	inst_rej=""
+	recorded=$group
 	case $group in
 		*'{out}'*|*' {rej}'*)
 			inst_work=$OUT/work-$name
@@ -613,7 +615,7 @@ setup_instance() {
 	mkdir -p "$OUT/afl-argv"
 	{
 		printf 'cwd=%s\n' "$inst_work"
-		printf 'argv=%s %s\n' "$binary" "$group"
+		printf 'argv=%s %s\n' "$binary" "$recorded"
 	} > "$OUT/afl-argv/$name"
 	echo "argv $name: $binary $group"
 }

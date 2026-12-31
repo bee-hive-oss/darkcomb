@@ -309,6 +309,7 @@ def read_inputs(
                 not path.is_file()
                 or path.name.startswith(("README", "."))
                 or path.name in NOT_INPUTS
+                or path.name.endswith(".argv")
             )
             if not skip and path.stat().st_size <= MAX_INPUT:
                 found.append((f"{kind}/{path.name}", path.read_bytes()))

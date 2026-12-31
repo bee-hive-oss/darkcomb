@@ -733,7 +733,11 @@ jobs:
             done < <(find "$out/afl" -path '*/queue/id:*' -type f -print0)
             while IFS= read -r -d '' f; do
               h=$(sha256sum "$f" | cut -c1-40)
-              [ -e "$work/crashes/$h" ] || cp "$f" "$work/crashes/$h"
+              [ -e "$work/crashes/$h" ] && continue
+              cp "$f" "$work/crashes/$h"
+              # How this instance ran patch. Triage replays the file with the same arguments.
+              argv="$out/afl-argv/$(basename "$(dirname "$(dirname "$f")")")"
+              if [ -f "$argv" ]; then cp "$argv" "$work/crashes/$h.argv"; fi
             done < <(find "$out/afl" \( -path '*/crashes/id:*' -o -path '*/hangs/id:*' \) -type f -print0)
             code=0
             tar --exclude='afl/*/crashes' --exclude='afl/*/hangs' -czf "$work/pack/state/state.tar.gz" -C "$out" afl || code=$?
@@ -753,7 +757,7 @@ jobs:
             echo "### Fuzz shard $SHARD piece $piece"
             echo "- new coverage inputs: $new_cov"
             echo "- corpus files: $(find "$work/seeds" -type f | wc -l)"
-            echo "- crash and hang files: $(find "$work/crashes" -type f | wc -l)"
+            echo "- crash and hang files: $(find "$work/crashes" -type f ! -name '*.argv' | wc -l)"
             if [ "$watchdog" = true ]; then echo "- stopped by the piece watchdog"; fi
           } >> "$GITHUB_STEP_SUMMARY"
           PACK
@@ -777,7 +781,7 @@ jobs:
           git -C "$push" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
             commit -q --allow-empty -m "run $GITHUB_RUN_ID shard $SHARD piece $piece"
           git -C "$push" push -q --force "$url" "HEAD:refs/fuzz/$GITHUB_RUN_ID/$FUZZ_TOOL/${FUZZ_ROLE:-shard}-$SHARD"
-          echo "piece $piece: saved $(find "$push/corpus" -type f | wc -l) corpus files and $(find "$push/crashes" -type f | wc -l) crash and hang files to the private repo"
+          echo "piece $piece: saved $(find "$push/corpus" -type f | wc -l) corpus files and $(find "$push/crashes" -type f ! -name '*.argv' | wc -l) crash and hang files to the private repo"
           SAVE
           cat > "$RUNNER_TEMP/fuzz-retry-save.sh" <<'RETRY'
           set -uo pipefail
@@ -2105,12 +2109,13 @@ jobs:
           PY
           skipped=0
           while IFS= read -r -d '' f; do
+            case "$f" in *.argv) continue ;; esac
             h=$(sha256sum "$f" | cut -c1-40)
-            case "$f" in
-              *.argv) base=$(basename "$f" .argv); grep -qx "$base" "$skip_file" && continue ;;
-              *) if grep -qx "$h" "$skip_file"; then skipped=$((skipped + 1)); continue; fi ;;
-            esac
-            [ -e "$dest/crashes/$h" ] || cp "$f" "$dest/crashes/$h"
+            if grep -qx "$h" "$skip_file"; then skipped=$((skipped + 1)); continue; fi
+            [ -e "$dest/crashes/$h" ] && continue
+            cp "$f" "$dest/crashes/$h"
+            # The sidecar keeps its file's name, because triage looks for <file>.argv.
+            if [ -f "$f.argv" ]; then cp "$f.argv" "$dest/crashes/$h.argv"; fi
           done < <(find "$work/shard-crashes" -type f -print0)
           echo "crash files: skipped $skipped new duplicates of known fingerprints"
           cov_n=0
@@ -2186,7 +2191,7 @@ jobs:
 
           before = {p.name for p in (work / "prev").iterdir() if p.is_file()} if (work / "prev").is_dir() else set()
           after = files(dest / "corpus")
-          crash_files = {n for n in files(dest / "crashes") if n != "index.json"}
+          crash_files = {n for n in files(dest / "crashes") if n != "index.json" and not n.endswith(".argv")}
           divergences = {n for n in files(dest / "divergences")}
           index_entries = None
           index = dest / "crashes" / "index.json"
@@ -2233,7 +2238,7 @@ jobs:
           fi
           git -C "$repo" add -A
           corpus_n=$(find "$dest/corpus" -type f | wc -l)
-          crash_n=$(find "$dest/crashes" -type f ! -name index.json | wc -l)
+          crash_n=$(find "$dest/crashes" -type f ! -name index.json ! -name '*.argv' | wc -l)
           if git -C "$repo" diff --cached --quiet; then
             echo "private main unchanged"
           else
@@ -2709,12 +2714,14 @@ jobs:
             case " /tmp $RUNNER_TEMP " in *" $dir "*) ;; *) mounts+=(-v "$dir:$dir") ;; esac
           done
           # fj-gh-sync #58: cap the triage container's memory so one heavy replay cannot take the runner down.
-          docker run -d --rm --network=none --memory=6g --memory-swap=6g "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
+          docker run -d --rm --network=none --memory=6g --memory-swap=6g --user "$(id -u):$(id -g)" -e HOME=/tmp "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
           bin="$RUNNER_TEMP/triage-patch"
           cat > "$bin" <<'WRAP'
           #!/bin/sh
           # The sanitizer build of GNU patch lives in the fuzz image. No network, no token.
-          exec docker exec -i -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" /opt/gnu/patch-2.8.1/bin/patch "$@"
+          # -w: run in darkcomb's fresh directory, not in the image's source tree, which all replays would share.
+          # timeout: darkcomb only kills the docker client after its 5 seconds, so a hang must be stopped in here.
+          exec docker exec -i -w "$PWD" -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" timeout -s KILL 6 /opt/gnu/patch-2.8.1/bin/patch "$@"
           WRAP
           chmod +x "$bin"
           extra=()
@@ -2723,7 +2730,7 @@ jobs:
               tmin="$RUNNER_TEMP/triage-patch-plain"
               cat > "$tmin" <<'WRAP'
           #!/bin/sh
-          exec docker exec -i "$(cat "$RUNNER_TEMP/triage-container.id")" /opt/gnu/patch-2.8.1-plain/bin/patch "$@"
+          exec docker exec -i -w "$PWD" "$(cat "$RUNNER_TEMP/triage-container.id")" timeout -s KILL 60 /opt/gnu/patch-2.8.1-plain/bin/patch "$@"
           WRAP
               chmod +x "$tmin"
               extra+=(--tmin-binary "$tmin")
@@ -2738,7 +2745,8 @@ jobs:
           directory = os.path.dirname(os.path.abspath(args[args.index("-i") + 1]))
           inner = args[:sep + 1] + ["/opt/gnu/patch-2.8.1-plain/bin/patch"] + args[sep + 2:]
           cid = open(os.path.join(os.environ["RUNNER_TEMP"], "triage-container.id")).read().strip()
-          os.execvp("docker", ["docker", "exec", "-i", "-w", directory, cid, "afl-tmin", *inner])
+          # Stop just before darkcomb's 240 second limit, which only ends the docker client.
+          os.execvp("docker", ["docker", "exec", "-i", "-w", directory, cid, "timeout", "-k", "5", "230", "afl-tmin", *inner])
           WRAP
                 chmod +x "$RUNNER_TEMP/triage-tools/afl-tmin"
                 export PATH="$RUNNER_TEMP/triage-tools:$PATH"
@@ -2937,12 +2945,14 @@ jobs:
           for dir in "$RUNNER_TEMP" "${TMPDIR:-/tmp}"; do
             case " /tmp $RUNNER_TEMP " in *" $dir "*) ;; *) mounts+=(-v "$dir:$dir") ;; esac
           done
-          docker run -d --rm --network=none "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
+          docker run -d --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
           bin="$RUNNER_TEMP/triage-patch"
           cat > "$bin" <<'WRAP'
           #!/bin/sh
           # The sanitizer build of GNU patch lives in the fuzz image. No network, no token.
-          exec docker exec -i -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" /opt/gnu/patch-2.8.1/bin/patch "$@"
+          # -w: run in darkcomb's fresh directory, not in the image's source tree, which all replays would share.
+          # timeout: darkcomb only kills the docker client after its 5 seconds, so a hang must be stopped in here.
+          exec docker exec -i -w "$PWD" -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" timeout -s KILL 6 /opt/gnu/patch-2.8.1/bin/patch "$@"
           WRAP
           chmod +x "$bin"
           export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0:symbolize=1"

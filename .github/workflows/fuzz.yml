@@ -398,7 +398,12 @@ jobs:
             commit=$(git -C "$RUNNER_TEMP/patch-rs" rev-parse HEAD)
           fi
           git -C "$RUNNER_TEMP/patch-rs" checkout -q --detach "$commit"
-          docker build -t compare-image -f "$RUNNER_TEMP/patch-rs/Containerfile" "$RUNNER_TEMP/patch-rs" 2>&1 | tail -n 20
+          # This build downloads GNU patch. The compare jobs have the saved copy (#137), so a mirror that is down
+          # must not stop them and the fuzz jobs here.
+          if ! docker build -t compare-image -f "$RUNNER_TEMP/patch-rs/Containerfile" "$RUNNER_TEMP/patch-rs" 2>&1 | tail -n 20; then
+            echo "::warning::preflight compare: the image did not build here; the compare jobs build it themselves"
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/port"
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
             -v "$RUNNER_TEMP/patch-rs:/src" -v "$RUNNER_TEMP/port:/port-out" -w /src \

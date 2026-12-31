@@ -15,6 +15,8 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+from darkcomb.history.keep import stored
+
 SCHEMA = "darkcomb.history-savannah.v1"
 TIMEOUT = 10.0
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -62,7 +64,7 @@ def run(root: Path, target: str, fetch=None) -> int:
         drafts = []
         status = "unreachable"
     output = root / "results" / target / "history-savannah.json"
-    if status == "unreachable" and output.is_file():
+    if status == "unreachable" and stored(output, "reports") is not None:
         print("savannah: unreachable, stored reports kept", flush=True)
         return 0
     document = build_document(spots, status, drafts)

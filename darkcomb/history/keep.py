@@ -7,6 +7,20 @@ from pathlib import Path
 from typing import Any
 
 
+def stored(path: Path, *lists: str) -> dict[str, Any] | None:
+    """The last written document, or None when it is missing or damaged.
+
+    A run that was stopped while writing leaves an empty or half file.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return document if all(isinstance(document.get(name), list) for name in lists) else None
+
+
 def keep_unread(
     document: dict[str, Any],
     path: Path,
@@ -23,9 +37,9 @@ def keep_unread(
     """
     order = [entry["name"] for entry in document[sources]]
     unread = {entry["name"] for entry in document[sources] if entry["status"] != "ok"}
-    if not unread or not path.is_file():
+    before = stored(path, items, "spots")
+    if not unread or before is None:
         return
-    before = json.loads(path.read_text(encoding="utf-8"))
     kept = {item["link"]: item for item in before[items] if item[owner] in unread}
     merged = kept | {item["link"]: item for item in document[items]}
     document[items] = sorted(

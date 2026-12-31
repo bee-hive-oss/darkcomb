@@ -57,9 +57,6 @@ _CTIME = re.compile(
     rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +"
     rb"\d{1,2} \d{2}:\d{2}:\d{2} \d{4}"
 )
-# Absolute paths that end in the patch binary. argv[0] is already "patch"
-# for both sides. A leftover tool path is not a port bug.
-_TOOL_PATH = re.compile(rb"(?:/[\w.+@=-]+)+/patch\b")
 _DIGITS = re.compile(r"\d+")
 # Names and patch text inside messages. The same bug prints a different one per input.
 _FROM_NAME = re.compile(r"((?:renamed|copied|read) from) .*\)$")
@@ -125,7 +122,6 @@ def _normalize_field(value: Any) -> Any:
 
 
 def _normalize_bytes(data: bytes) -> bytes:
-    data = _TOOL_PATH.sub(b"patch", data)
     data = _TEMP_DIR.sub(_temp_dir, data)
     data = _TEMP_SUFFIX.sub(_temp_suffix, data)
     data = _WORK_DIR.sub(b"darkcomb-diff-XXXX", data)
@@ -302,19 +298,15 @@ def suggest_class(
     port: dict[str, Any],
     approved: dict[str, str],
 ) -> str:
-    """Return ``GNU bug``, ``port bug``, ``intended divergence``, or ``agree``."""
-    if port["timeout"]:
-        return "port bug"
-    if gnu["timeout"]:
+    """Return ``GNU bug``, ``port bug``, ``intended divergence``, or ``agree``.
+
+    A hang or crash of GNU is a GNU bug, also when the port fails there too.
+    """
+    if gnu["timeout"] or _crashed(gnu):
         return "GNU bug"
-    gnu_crash = _crashed(gnu)
-    port_crash = _crashed(port)
-    if gnu_crash and not port_crash:
-        return "GNU bug"
-    if port_crash and not gnu_crash:
+    if port["timeout"] or _crashed(port):
         return "port bug"
-    changed = [item for item in differences(gnu, port) if item != "timeout"]
-    if not changed and not gnu_crash and not port_crash:
+    if not differences(gnu, port):
         return "agree"
     if name in approved:
         return "intended divergence"

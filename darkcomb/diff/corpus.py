@@ -29,15 +29,11 @@ from darkcomb.config import (
     text_setting,
 )
 from darkcomb.diff.compare import clustered_drafts, load_divergences
-from darkcomb.diff.runner import Plan, has_diff_header, run_planned
+from darkcomb.diff.runner import Plan, run_planned
 from darkcomb.findings.fingerprint import fingerprint
 
 _AFL_ID = re.compile(r"id:\d+")
 _HASH_NAME = re.compile(r"[0-9a-f]{64}")
-
-
-# Same seed runner.plan_input stages for a headerless input.
-_HEADERLESS_SEED = b"a\nb\nc\n"
 
 
 def candidate_replay(
@@ -49,25 +45,13 @@ def candidate_replay(
     limit: float,
     approved: dict[str, str],
 ):
-    """Replay callable for buckets: plan each candidate from its own bytes.
-
-    A candidate with a diff header uses ``corpus_plan``, like the corpus
-    compare. A headerless candidate uses the ``plan_input`` rule,
-    ``patch -i INPUT f`` with the ``a\\nb\\nc\\n`` seed.
-    """
+    """Replay callable for buckets: run each candidate like the corpus compare."""
 
     def replay(candidate: bytes) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="darkcomb-bucket-") as tmp:
             path = Path(tmp) / "candidate"
             path.write_bytes(candidate)
-            if has_diff_header(candidate):
-                plan = corpus_plan(path, originals, mode, argv)
-            else:
-                plan = Plan(
-                    args=("-i", str(path.resolve()), "f"),
-                    stdin_path=None,
-                    seeds=(("f", _HEADERLESS_SEED),),
-                )
+            plan = corpus_plan(path, originals, mode, argv)
             return run_planned("candidate", plan, gnu, port, limit, approved)
 
     return replay

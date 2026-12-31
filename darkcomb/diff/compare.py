@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import tomllib
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,22 @@ _CTIME = re.compile(
 # for both sides. A leftover tool path is not a port bug.
 _TOOL_PATH = re.compile(rb"(?:/[\w.+@=-]+)+/patch\b")
 _DIGITS = re.compile(r"\d+")
+# Names and patch text inside messages. The same bug prints a different one per input.
+_FROM_NAME = re.compile(r"((?:renamed|copied|read) from) .*\)$")
+_PATCHED_NAME = re.compile(
+    r"((?:patching|checking) (?:file|symbolic link)|file name|the file|"
+    r"rejects to file|deleting file) .*?(?= \((?:already )?\w+ from <name>\)$|$)"
+)
+_QUOTED_TEXT = re.compile(r"( at line N(?: of patch)?): .+")
+# How two texts differ when the signature would show them as the same. The first that fits wins.
+_KINDS = (
+    ("last newline", re.compile(rb"\n\Z")),
+    ("carriage return", re.compile(rb"\r")),
+    ("spacing", re.compile(rb"\s+")),
+    ("quotes", re.compile(rb"['\"\\]")),
+    ("non-ASCII bytes", re.compile(rb"[^\x00-\x7f]+")),
+    ("number", re.compile(rb"\d+")),
+)
 
 
 def differences(gnu: dict[str, Any], port: dict[str, Any]) -> list[str]:
@@ -142,17 +159,59 @@ def _pair_key(pair: tuple[Any, Any]) -> tuple[str, bytes]:
 
 
 def divergence_signature(gnu: dict[str, Any], port: dict[str, Any]) -> str:
-    """Exit codes, differing fields, and a digit-stripped message line.
+    """Exit codes, differing fields, and what differs first in them.
 
-    The key does not include the input file name, so the same root cause
-    clusters across AFL queue names and across nights.
+    The key does not include the input name or a patched file's name, so the
+    same root cause clusters across AFL queue names and across nights.
     """
     fields = differences(gnu, port)
     gnu_exit = "timeout" if gnu.get("timeout") else str(gnu.get("exit_code"))
     port_exit = "timeout" if port.get("timeout") else str(port.get("exit_code"))
-    template = _message_template(gnu) or _message_template(port)
     field_key = ",".join(fields) if fields else "none"
-    return f"gnu={gnu_exit}|port={port_exit}|fields={field_key}|msg={template}"
+    parts = [f"gnu={gnu_exit}", f"port={port_exit}", f"fields={field_key}"]
+    # What a timeout cut off is not the same on the next run.
+    stable = [] if "timeout" in fields else fields
+    texts = [name for name in ("stdout", "stderr") if name in stable]
+    parts += [f"{name}={_first_difference(gnu[name], port[name])}" for name in texts]
+    if "files" in stable:
+        parts.append(f"files={_file_kinds(gnu['files'], port['files'])}")
+    if not texts:
+        parts.append(f"msg={_message_template(gnu) or _message_template(port)}")
+    return "|".join(parts)
+
+
+def _first_difference(gnu: bytes, port: bytes) -> str:
+    """The first line that is not the same on both sides, as two templates."""
+    left, right = (_normalize_bytes(data).splitlines() for data in (gnu, port))
+    for pair in zip_longest(left, right):
+        if pair[0] != pair[1]:
+            shown = ["nothing" if line is None else _line_template(line) for line in pair]
+            if None not in pair and shown[0] == shown[1]:
+                shown[1] = f"other {_kind(*pair)}"
+            return " / ".join(shown)
+    return "line endings"
+
+
+def _kind(left: bytes, right: bytes) -> str:
+    for kind, ignored in _KINDS:
+        if ignored.sub(b"", left) == ignored.sub(b"", right):
+            return kind
+    return "content"
+
+
+def _file_kinds(gnu: dict[str, bytes], port: dict[str, bytes]) -> str:
+    """How the written files differ, without their names."""
+    kinds: set[str] = set()
+    for name in set(gnu) | set(port):
+        left, right = gnu.get(name), port.get(name)
+        if left == right:
+            continue
+        kind = next((end for end in (".orig", ".rej") if name.endswith(end)), "file")
+        if left is None or right is None:
+            kinds.add(f"{kind} only from {'port' if left is None else 'GNU'}")
+        else:
+            kinds.add(f"{kind} {_kind(left, right)}")
+    return ",".join(sorted(kinds))
 
 
 def clustered_drafts(items: list[tuple[dict[str, Any], bytes]]) -> list[dict[str, Any]]:
@@ -215,12 +274,20 @@ def _message_template(run: dict[str, Any]) -> str:
         raw = text
     else:
         return ""
-    normalized = _normalize_bytes(raw).decode("utf-8", "replace")
-    for line in normalized.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return _DIGITS.sub("N", stripped)[:160]
+    for line in _normalize_bytes(raw).splitlines():
+        if line.strip():
+            return _line_template(line)
     return ""
+
+
+def _line_template(line: bytes) -> str:
+    """One output line without its numbers, file names, and quoted patch text."""
+    text = _DIGITS.sub("N", line.decode("utf-8", "replace").strip())
+    if text.startswith("|"):
+        return "| <text>"
+    text = _FROM_NAME.sub(r"\1 <name>)", text)
+    text = _PATCHED_NAME.sub(r"\1 <name>", text)
+    return _QUOTED_TEXT.sub(r"\1: <text>", text)[:160]
 
 
 def suggest_class(

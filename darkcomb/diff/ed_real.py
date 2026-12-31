@@ -17,6 +17,7 @@ The dry-run compare and its ledger are not touched here.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -63,8 +64,9 @@ import sys
 def stable_argv(argv):
     # GNU patch gives ed a random temp output name, and the port gives it
     # its own temp name. Those names differ on every run, so the file
-    # operand is recorded as <file>. The flags and the script stay exact.
-    out = list(argv)
+    # operand is recorded as <file>. "-" is the old spelling of "-s", which
+    # GNU patch still uses. The other flags and the script stay exact.
+    out = ["-s" if arg == "-" else arg for arg in argv]
     if out and not out[-1].startswith("-"):
         out[-1] = "<file>"
     return out
@@ -356,6 +358,8 @@ def compare_case(
     signature = divergence_signature(gnu_run, port_run)
     if extra:
         signature = signature + "|ed=" + ",".join(extra)
+    if ED_SCRIPT_DIFFERS in extra:
+        signature += _ed_difference(gnu_run["ed_log"], port_run["ed_log"])
     return {
         "input": name,
         "class": label,
@@ -366,6 +370,31 @@ def compare_case(
         "port": _public(port_run),
         "signature": signature,
     }
+
+
+def _ed_line(lines: list[bytes], index: int) -> str:
+    if index >= len(lines):
+        return "nothing"
+    line = lines[index]
+    if re.fullmatch(rb"[\d,]+[acdi]", line):
+        return "command"
+    if re.match(rb"[\s\d,$.+;'/-]*(?:[wWreE]\s*)?!", line):
+        return "shell escape"
+    if line.startswith(b"argv: ") or line in {b"w", b"q", b".", b"s/.//", b"end-record"}:
+        return line.decode("utf-8", "replace")
+    return "text"
+
+
+def _ed_difference(gnu_log: bytes, port_log: bytes) -> str:
+    """What kind of line differs first, so one ed finding does not hide the next."""
+    gnu, port = (
+        [line for line in log.splitlines() if not line.startswith(b"stdin-bytes: ")]
+        for log in (gnu_log, port_log)
+    )
+    index = 0
+    while index < min(len(gnu), len(port)) and gnu[index] == port[index]:
+        index += 1
+    return f"|gnu-ed={_ed_line(gnu, index)}|port-ed={_ed_line(port, index)}"
 
 
 def _public(run: dict[str, Any]) -> dict[str, Any]:

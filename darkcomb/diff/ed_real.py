@@ -41,7 +41,12 @@ from darkcomb.diff.corpus import (
     mode_argv,
     seed_originals,
 )
-from darkcomb.diff.ledger import content_hash, load_ledger, save_ledger
+from darkcomb.diff.ledger import (
+    content_hash,
+    load_ledger,
+    refuse_inside_repo,
+    save_ledger,
+)
 from darkcomb.diff.runner import _require_binary
 
 ED_SCRIPT_DIFFERS = "ed script differs"
@@ -405,7 +410,10 @@ def run_ed_real(
         raise SystemExit(f"no inputs in {folder}")
     seen: set[str] = set()
     skipped = 0
+    if divergences is not None:
+        refuse_inside_repo(divergences)
     if ledger is not None:
+        refuse_inside_repo(ledger)
         seen = load_ledger(ledger)
     pending: list[tuple[Path, bytes, str]] = []
     for path in files:
@@ -431,8 +439,7 @@ def run_ed_real(
     known: list[dict[str, str]] = []
     matched = 0
     for digest, data, case in ran:
-        if ledger is not None:
-            seen.add(digest)
+        cases.append(case)
         label = known_label(root, target, case["input"], data, case, approved, names)
         special = case["class"] in {ED_SCRIPT_DIFFERS, FILE_OUTSIDE_TARGET}
         if label is not None and not special:
@@ -442,12 +449,16 @@ def run_ed_real(
             matched += 1
         else:
             fresh.append((case, data))
-        cases.append(case)
+            if divergences is None:
+                # Written nowhere, so the next run has to find it again.
+                continue
+        seen.add(digest)
     drafts = clustered_drafts(fresh)
-    if ledger is not None:
-        save_ledger(ledger, seen)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)
+    # Last: an input in the ledger is never looked at again.
+    if ledger is not None:
+        save_ledger(ledger, seen)
     report: dict[str, Any] = {
         "schema": "darkcomb.diff.v1",
         "target": target,

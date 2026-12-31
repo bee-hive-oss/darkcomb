@@ -19,7 +19,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -233,13 +232,6 @@ def _snapshot(root: Path) -> dict[str, tuple[Any, ...]]:
     return found
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-
-
 def run_side(
     binary: str,
     data: bytes,
@@ -266,10 +258,11 @@ def run_side(
         fake.write_text(_FAKE_ED.replace("__PYTHON__", sys.executable), encoding="utf-8")
         fake.chmod(0o755)
         log = sandbox / LOG_NAME
+        source = sandbox / "input"
+        source.write_bytes(data)
         before = _snapshot(sandbox)
         original_path = os.environ.get("PATH", os.defpath)
         env = os.environ.copy()
-        env["LC_ALL"] = "C"
         env["PATH"] = str(bin_dir) + os.pathsep + original_path
         env["TMPDIR"] = str(tmp)
         env["HOME"] = str(tmp)
@@ -280,25 +273,9 @@ def run_side(
         preload = preload_library()
         if preload:
             env["LD_PRELOAD"] = preload
-        proc = subprocess.Popen(
-            ["patch", *argv],
-            executable=binary,
-            cwd=work,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
+        timed_out, code, stdout, stderr = runner._execute(
+            [binary, *argv], work, source, timeout, env
         )
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(input=data, timeout=timeout)
-            code: int | None = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
-            stdout, stderr = proc.communicate()
-            code = None
         after = _snapshot(sandbox)
         outside: list[str] = []
         for rel in sorted(set(before) | set(after)):

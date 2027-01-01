@@ -4,7 +4,7 @@ Finds bugs nobody has found yet in GNU tools and their Rust ports by aiming at t
 
 ![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)
 
-Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+Part of [Bee Hive OSS](https://beehiveoss.org).
 
 ## Why
 

@@ -2623,6 +2623,10 @@ jobs:
             done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          tail -n 20 "$err" | while IFS= read -r line; do
+            if [ -n "${GH_TOKEN:-}" ]; then line=${line//"$GH_TOKEN"/***}; fi
+            printf '%s\n' "$line" >&2
+          done
           echo "starting the next chunk failed (exit $code)" >&2
           exit "$code"
 
@@ -2925,7 +2929,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$RUNNER_TEMP/_corpus"
-          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help > /dev/null
+          help=$(PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize --help)
           cid_file="$RUNNER_TEMP/triage-container.id"
           rm -f "$cid_file"
           stop_triage_container() {
@@ -2945,7 +2949,8 @@ jobs:
           for dir in "$RUNNER_TEMP" "${TMPDIR:-/tmp}"; do
             case " /tmp $RUNNER_TEMP " in *" $dir "*) ;; *) mounts+=(-v "$dir:$dir") ;; esac
           done
-          docker run -d --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
+          # fj-gh-sync #65: cap the triage container's memory so one heavy replay cannot take the runner down.
+          docker run -d --rm --network=none --memory=6g --memory-swap=6g --user "$(id -u):$(id -g)" -e HOME=/tmp "${mounts[@]}" fuzz-image sleep infinity > "$cid_file"
           bin="$RUNNER_TEMP/triage-patch"
           cat > "$bin" <<'WRAP'
           #!/bin/sh
@@ -2955,22 +2960,142 @@ jobs:
           exec docker exec -i -w "$PWD" -e ASAN_OPTIONS -e UBSAN_OPTIONS "$(cat "$RUNNER_TEMP/triage-container.id")" timeout -s KILL 6 /opt/gnu/patch-2.8.1/bin/patch "$@"
           WRAP
           chmod +x "$bin"
+          extra=()
+          case "$help" in
+            *--tmin-binary*)
+              tmin="$RUNNER_TEMP/triage-patch-plain"
+              cat > "$tmin" <<'WRAP'
+          #!/bin/sh
+          exec docker exec -i -w "$PWD" "$(cat "$RUNNER_TEMP/triage-container.id")" timeout -s KILL 60 /opt/gnu/patch-2.8.1-plain/bin/patch "$@"
+          WRAP
+              chmod +x "$tmin"
+              extra+=(--tmin-binary "$tmin")
+              if ! command -v afl-tmin >/dev/null 2>&1; then
+                # Run afl-tmin from the fuzz image. darkcomb puts the input and output in one temporary directory.
+                mkdir -p "$RUNNER_TEMP/triage-tools"
+                cat > "$RUNNER_TEMP/triage-tools/afl-tmin" <<'WRAP'
+          #!/usr/bin/env python3
+          import os, sys
+          args = sys.argv[1:]
+          sep = args.index("--")
+          directory = os.path.dirname(os.path.abspath(args[args.index("-i") + 1]))
+          inner = args[:sep + 1] + ["/opt/gnu/patch-2.8.1-plain/bin/patch"] + args[sep + 2:]
+          cid = open(os.path.join(os.environ["RUNNER_TEMP"], "triage-container.id")).read().strip()
+          # Stop just before darkcomb's 240 second limit, which only ends the docker client.
+          os.execvp("docker", ["docker", "exec", "-i", "-w", directory, cid, "timeout", "-k", "5", "230", "afl-tmin", *inner])
+          WRAP
+                chmod +x "$RUNNER_TEMP/triage-tools/afl-tmin"
+                export PATH="$RUNNER_TEMP/triage-tools:$PATH"
+              fi
+              ;;
+          esac
+          case "$help" in
+            *--upstream-version*) extra+=(--upstream-version 2.8.1) ;;
+          esac
           export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0:symbolize=1"
           export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1:symbolize=1"
-          PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard "$SHARD/$TRIAGE_SHARDS" --timeout 5
-          out="$repo/targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
-          [ -d "$out" ] || { echo "triage shard $SHARD: nothing written"; exit 0; }
+          path="targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
+          out="$repo/$path"
+          shared="shared/fingerprints.json"
           b64=$(printf 'x-access-token:%s' "$CORPUS_TOKEN" | base64 -w0)
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          git -C "$repo" add -f -- "targets/$FUZZ_TOOL/triage/shards/$SHARD-of-$TRIAGE_SHARDS"
-          tree=$(git -C "$repo" write-tree)
-          git -C "$repo" reset -q
-          commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
-            commit-tree "$tree" -m "triage shard $SHARD run $GITHUB_RUN_ID")
-          git -C "$repo" push -q --force origin "$commit:refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/shard-$SHARD"
-          echo "triage shard $SHARD/$TRIAGE_SHARDS saved to the private repo"
+
+          save_shard() {
+            # Save only this shard's directory and the shared fingerprints, in a separate index.
+            export GIT_INDEX_FILE="$RUNNER_TEMP/triage-shard.index"
+            rm -f "$GIT_INDEX_FILE"
+            git -C "$repo" add -f -- "$path"
+            if [ -f "$repo/$shared" ]; then git -C "$repo" add -f -- "$shared"; fi
+            tree=$(git -C "$repo" write-tree)
+            rm -f "$GIT_INDEX_FILE"
+            unset GIT_INDEX_FILE
+            commit=$(git -C "$repo" -c user.name="darkcomb-fuzz" -c user.email="darkcomb-fuzz@users.noreply.github.com" \
+              commit-tree "$tree" -m "triage shard $SHARD run $GITHUB_RUN_ID")
+            pushed=0
+            for try in 1 2 3 4 5; do
+              if git -C "$repo" push -q --force origin "$commit:refs/fuzz/triage/$GITHUB_RUN_ID/$FUZZ_TOOL/shard-$SHARD"; then
+                pushed=1
+                break
+              fi
+              echo "triage shard $SHARD: save retry $try"
+              sleep $((try * 5))
+            done
+            [ "$pushed" = 1 ] || { echo "triage shard $SHARD: could not save the batch" >&2; exit 1; }
+          }
+
+          nothing_new() {
+            # darkcomb writes an empty triaged.jsonl when the shard has nothing new.
+            [ ! -d "$out" ] || { [ ! -s "$out/triaged.jsonl" ] && [ -z "$(find "$out" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]; }
+          }
+
+          for flag in --batch-size --memory-mb; do
+            case "$help" in
+              *"$flag"*) ;;
+              *) echo "triage error: darkcomb crashes sanitize missing $flag" >&2; exit 1 ;;
+            esac
+          done
+
+          # Resume: restore the newest earlier save of this shard, so batches saved by a run whose
+          # merge did not fold them are not lost.
+          best_ref=""
+          best_time=0
+          best_run=0
+          while read -r ref; do
+            [ -n "$ref" ] || continue
+            rest=${ref#refs/fuzz/triage/}
+            run=${rest%%/*}
+            [[ "$run" =~ ^[0-9]+$ ]] || continue
+            [ "$run" != "$GITHUB_RUN_ID" ] || continue
+            [ "$rest" = "$run/$FUZZ_TOOL/shard-$SHARD" ] || continue
+            git -C "$repo" fetch -q origin "+$ref:refs/triage-earlier/$run" || continue
+            t=$(git -C "$repo" log -1 --format=%ct "refs/triage-earlier/$run")
+            if [ "$t" -gt "$best_time" ] || { [ "$t" -eq "$best_time" ] && [ "$run" -gt "$best_run" ]; }; then
+              best_time=$t
+              best_ref="refs/triage-earlier/$run"
+              best_run=$run
+            fi
+          done < <(git -C "$repo" ls-remote origin 'refs/fuzz/triage/*' | awk '{print $2}')
+          if [ -n "$best_ref" ]; then
+            restored=0
+            if git -C "$repo" cat-file -e "$best_ref:$path/triaged.jsonl" 2>/dev/null; then
+              rm -rf "$out"
+              git -C "$repo" checkout -q "$best_ref" -- "$path"
+              restored=1
+            fi
+            if git -C "$repo" cat-file -e "$best_ref:$shared" 2>/dev/null; then
+              git -C "$repo" checkout -q "$best_ref" -- "$shared"
+            fi
+            echo "triage shard $SHARD: restored an earlier partial save (shard folder restored: $restored)"
+          fi
+
+          # fj-gh-sync #65: replay in small batches and save after every batch, so a runner that dies
+          # mid-triage keeps the batches already finished. Stop starting batches after 100 minutes.
+          started=$(date +%s)
+          batches=0
+          remaining=""
+          log="$RUNNER_TEMP/triage-batch.log"
+          while :; do
+            if [ "$batches" -gt 0 ] && [ $(( $(date +%s) - started )) -ge 6000 ]; then
+              echo "triage shard $SHARD: stopping after $batches batches and 100 minutes, remaining ${remaining:-unknown}"
+              break
+            fi
+            PYTHONPATH="$GITHUB_WORKSPACE" python3 -m darkcomb crashes sanitize "$repo" --tool "$FUZZ_TOOL" --binary "$bin" --shard "$SHARD/$TRIAGE_SHARDS" --timeout 5 --batch-size 250 --memory-mb 2048 "${extra[@]}" | tee "$log"
+            batches=$((batches + 1))
+            remaining=$(sed -n 's/.*remaining \([0-9][0-9]*\).*/\1/p' "$log" | tail -n 1)
+            if [ "$batches" -eq 1 ] && nothing_new; then
+              rm -rf "$out"
+              echo "triage shard $SHARD: nothing new"
+              exit 0
+            fi
+            save_shard
+            echo "triage shard $SHARD/$TRIAGE_SHARDS: batch $batches saved, remaining ${remaining:-unknown}"
+            [ "$remaining" = 0 ] && break
+            [ -n "$remaining" ] || { echo "triage shard $SHARD: no remaining count in the batch output" >&2; exit 1; }
+          done
+          echo "triage shard $SHARD/$TRIAGE_SHARDS: $batches batches saved to the private repo, remaining ${remaining:-unknown}"
+          echo "- triage shard $SHARD/$TRIAGE_SHARDS: $batches batches saved, remaining ${remaining:-unknown}" >> "$GITHUB_STEP_SUMMARY"
 
   triage-merge:
     needs: [plan, triage-backfill]

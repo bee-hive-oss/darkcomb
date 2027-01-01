@@ -21,3 +21,4 @@ targeted = "python3 -m darkcomb generate patch --aim --touched-file {touched} --
 description = "Finds untested edge cases in GNU tools and their Rust ports."
 status = "in-progress"
 category = "other"
+license = "AGPL-3.0-or-later"

@@ -33,7 +33,8 @@ def run(root: Path, target: str, args: Any) -> int:
     if pinned != commit:
         raise SystemExit("port.commit does not match the recorded coverage commit")
     commit = fuzz_commit(root, target)
-    out = Path(args.out)
+    # cargo fuzz runs inside the checkout, so a relative path would miss.
+    out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     seeds = resolve_seeds(args.seeds, bool(args.no_seeds), out / "seeds")
     minutes = chunk_minutes(args.minutes, config)

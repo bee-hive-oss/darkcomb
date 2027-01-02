@@ -517,6 +517,7 @@ def _produce(
         cwd=repo,
         check=False,
         text=True,
+        errors="replace",
         capture_output=True,
         env={**env, suite_env: str(binary)},
     )

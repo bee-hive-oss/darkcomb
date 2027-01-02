@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 COMMIT_RE = re.compile(r"\b([0-9a-fA-F]{40})\b")
 LINE_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9_./-]+\.c):(\d+)\b")
-_READ_ERRORS = (OSError, ValueError, TypeError, KeyError)
+_READ_ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError)
 SKIP_FUNCTIONS = {
     "strcmp",
     "strncmp",

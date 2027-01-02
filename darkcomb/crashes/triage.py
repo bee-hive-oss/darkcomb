@@ -487,6 +487,8 @@ def _repro_block(data: bytes) -> list[str]:
     if (
         text is not None
         and "```" not in text
+        and "\u2014" not in text  # _ascii refuses these two in a draft
+        and "\u2013" not in text
         and all(char in "\n\t" or char.isprintable() for char in text)
     ):
         return ["```", text.rstrip("\n"), "```"]

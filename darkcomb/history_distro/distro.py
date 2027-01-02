@@ -12,12 +12,13 @@ from __future__ import annotations
 import json
 import re
 from html import unescape
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
 SCHEMA = "darkcomb.history-distro.v1"
 # A timeout, a transport error, or a payload we cannot parse.
-_READ_ERRORS = (OSError, ValueError, TypeError, KeyError)
+_READ_ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError)
 TIMEOUT = 10.0
 TRACKER_ORDER = ("debian", "ubuntu", "fedora", "redhat")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

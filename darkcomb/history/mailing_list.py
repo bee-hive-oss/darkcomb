@@ -6,6 +6,7 @@ import json
 import mailbox
 import os
 import re
+from email.errors import HeaderParseError
 from email.header import decode_header, make_header
 from pathlib import Path
 from typing import Any
@@ -254,7 +255,7 @@ def _header(message, name: str) -> str:
         return ""
     try:
         return str(make_header(decode_header(str(raw))))
-    except (ValueError, IndexError):
+    except (ValueError, LookupError, HeaderParseError):
         return str(raw)
 
 
@@ -275,7 +276,10 @@ def _decode_part(part) -> str:
         text = part.get_payload()
         return text if isinstance(text, str) else ""
     charset = part.get_content_charset() or "utf-8"
-    return payload.decode(charset, errors="replace")
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:  # mail names charsets that do not exist
+        return payload.decode("utf-8", errors="replace")
 
 
 def _release_sources() -> dict[str, str]:

@@ -352,7 +352,10 @@ def read_args(sidecar: Path) -> tuple[str, ...]:
         return ()
     for line in sidecar.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.startswith("argv="):
-            parts = shlex.split(line[5:])
+            try:
+                parts = shlex.split(line[5:])
+            except ValueError:  # a lone quote
+                parts = line[5:].split()
             return tuple(parts[1:])
     return ()
 

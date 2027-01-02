@@ -40,8 +40,15 @@ MAX_INPUT = 1 << 20
 DEFAULT_BUDGET = 60.0
 _SIGNALS = {132: "SIGILL", 134: "SIGABRT", 136: "SIGFPE", 139: "SIGSEGV"}
 _SKIP_FRAME = ("__interceptor_", "__asan", "__sanitizer", "__ubsan")
-_SKIP_WHERE = ("libasan", "libclang_rt", "compiler-rt", "sanitizer_common")
-_ASAN = re.compile(r"ERROR: AddressSanitizer: ([A-Za-z0-9_-]+)")
+_SKIP_WHERE = (
+    "libasan",
+    "libclang_rt",
+    "compiler-rt",
+    "libsanitizer",
+    "sanitizer_common",
+)
+# "attempting double-free" and "attempting free on address ..." are two bugs.
+_ASAN = re.compile(r"ERROR: AddressSanitizer: (?:attempting )?([A-Za-z0-9_-]+)")
 _UBSAN = re.compile(r"(\S+?):(\d+):\d+: runtime error: (.*)")
 _FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+in\s+(\S+)\s+(\S+)")
 _BARE_FRAME = re.compile(r"^\s*#\d+\s+0x[0-9a-f]+\s+\(([^)+]+)\+(0x[0-9a-f]+)\)")
@@ -379,6 +386,12 @@ def _issue_19_bytes() -> bytes | None:
 
 
 def _top_frame(output: str) -> str:
+    """The first frame with a source line, else the first frame of all.
+
+    The sanitizer's own free or strlen has no source line, only a module. It
+    tops every bug that goes through it, so it does not name one.
+    """
+    first = ""
     for line in output.splitlines():
         frame = _FRAME.match(line)
         if frame:
@@ -388,11 +401,14 @@ def _top_frame(output: str) -> str:
             parts = where.split(":")
             name = os.path.basename(parts[0])
             line_no = f":{parts[1]}" if len(parts) > 1 and parts[1].isdigit() else ""
-            return f"{func} {name}{line_no}"
+            if not where.startswith("("):
+                return f"{func} {name}{line_no}"
+            first = first or f"{func} {name}{line_no}"
+            continue
         bare = _BARE_FRAME.match(line)
         if bare and not any(bit in bare.group(1) for bit in _SKIP_WHERE):
-            return f"{os.path.basename(bare.group(1))}+{bare.group(2)}"
-    return "no-frame"
+            first = first or f"{os.path.basename(bare.group(1))}+{bare.group(2)}"
+    return first or "no-frame"
 
 
 def _stack(output: str) -> str:

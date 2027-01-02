@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -88,6 +89,11 @@ def list_buckets(triage_dir: Path) -> list[Path]:
     )
 
 
+def _without_lines(signature: str) -> str:
+    """HEAD has other line numbers than the release for the same code."""
+    return re.sub(r"(\.[ch])-\d+(?=_|$)", r"\1", signature)
+
+
 def _replay_signature(result, args: tuple[str, ...]) -> str:
     if result.kind == "hang":
         return hang_signature(result.output, args)
@@ -99,7 +105,8 @@ def _fails(result, kind: str, signature: str, args: tuple[str, ...], same_signat
         return result.kind == "hang"
     if result.kind != "crash":
         return False
-    return not (same_signature and _replay_signature(result, args) != signature)
+    found = _replay_signature(result, args)
+    return not same_signature or _without_lines(found) == _without_lines(signature)
 
 
 def _repro_text(data: bytes) -> str:

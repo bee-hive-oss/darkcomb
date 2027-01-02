@@ -1782,13 +1782,19 @@ jobs:
           work="$RUNNER_TEMP/fuzz"
           merged="$work/merged"
           mkdir -p "$merged" "$work/prev" "$work/shards"
-          for src in "$work/prev" "$work/shards"/*; do
-            [ -d "$src" ] || continue
-            while IFS= read -r -d '' f; do
-              h=$(sha256sum "$f" | cut -c1-40)
-              [ -e "$merged/$h" ] || cp "$f" "$merged/$h"
-            done < <(find "$src" -type f -print0)
-          done
+          # Two processes per file cost 3 ms each. With 14 shards that was minutes of this job's 60.
+          python3 - "$work" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          work = Path(sys.argv[1])
+          for src in [work / "prev", *sorted((work / "shards").iterdir())]:
+              for path in src.rglob("*"):
+                  if path.is_file():
+                      data = path.read_bytes()
+                      target = work / "merged" / hashlib.sha256(data).hexdigest()[:40]
+                      if not target.exists():
+                          target.write_bytes(data)
+          PY
           total=$(find "$merged" -type f | wc -l)
           for src in "$work/prev" "$work/shards"/*; do
             [ -d "$src" ] || continue

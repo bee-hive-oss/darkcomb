@@ -231,13 +231,20 @@ def _snapshot(work: Path) -> dict[str, bytes]:
     found: dict[str, bytes] = {}
     for dirpath, dirnames, filenames in os.walk(work):
         dirnames.sort()
-        for name in sorted(filenames):
+        # os.walk lists a symlink to a directory with the directories.
+        links = [name for name in dirnames if (Path(dirpath) / name).is_symlink()]
+        for name in sorted(filenames + links):
             path = Path(dirpath) / name
             rel = path.relative_to(work).as_posix()
             if path.is_symlink():
-                found[rel] = b"symlink:" + os.readlink(path).encode()
+                found[rel] = b"symlink:" + os.readlink(os.fsencode(path))
                 continue
-            found[rel] = path.read_bytes()
+            try:
+                found[rel] = path.read_bytes()
+            except PermissionError:
+                # A git-style patch can create a file without read permission.
+                path.chmod(0o600)
+                found[rel] = path.read_bytes()
     return found
 
 

@@ -97,7 +97,9 @@ def _normalize_field(value: Any) -> Any:
     if isinstance(value, bytes):
         return _normalize_bytes(value)
     if isinstance(value, str):
-        return _normalize_bytes(value.encode("utf-8")).decode("utf-8")
+        # File names from os.walk keep non-UTF-8 bytes as surrogates.
+        raw = value.encode("utf-8", "surrogateescape")
+        return _normalize_bytes(raw).decode("utf-8", "surrogateescape")
     return value
 
 

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import resource
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -27,6 +29,8 @@ from darkcomb.diff.compare import (
 # reaches that hang for a `3d2` / `.` fragment. The hang also needs `ed`
 # on PATH; without it GNU exits 2 instead of looping.
 _HEADERLESS_SEED = b"a\nb\nc\n"
+# Bytes one run may write to one file. AFL inputs are at most 1 MB.
+_WRITE_LIMIT = 16 << 20
 _HEADER_PREFIXES = (b"--- ", b"+++ ", b"diff ", b"*** ", b"Index:")
 
 
@@ -178,6 +182,7 @@ def _run_binary(binary: str, plan: Plan, timeout: float) -> dict[str, Any]:
             "exit_code": code,
             "stdout": stdout,
             "stderr": stderr,
+            "modes": file_modes(work),
             "files": _snapshot(work),
         }
     finally:
@@ -189,34 +194,39 @@ def _execute(
     cwd: Path,
     stdin_path: Path | None,
     timeout: float,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, int | None, bytes, bytes]:
-    stdin_fh = stdin_path.open("rb") if stdin_path is not None else None
-    try:
-        binary = argv[0]
-        # Same argv[0], locale, and PATH for both binaries. ed stays on PATH
-        # when it is already there, so one side is not missing it.
-        env = os.environ.copy()
-        env["LC_ALL"] = "C"
+    binary = argv[0]
+    # Same argv[0], locale, and PATH for both binaries. ed stays on PATH
+    # when it is already there, so one side is not missing it.
+    env = dict(os.environ if env is None else env, LC_ALL="C")
+    with (
+        open(stdin_path or os.devnull, "rb") as stdin,
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+    ):
         proc = subprocess.Popen(
             ["patch", *argv[1:]],
             executable=binary,
             cwd=cwd,
             env=env,
-            stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdin=stdin,
+            stdout=out,
+            stderr=err,
             start_new_session=True,
         )
-    finally:
-        if stdin_fh is not None:
-            stdin_fh.close()
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        stdout, stderr = proc.communicate()
-        return True, None, stdout, stderr
-    return False, proc.returncode, stdout, stderr
+        # A hang that prints must not fill the memory or the disk. The kernel
+        # stops it with SIGXFSZ, so it counts as a crash.
+        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (_WRITE_LIMIT, _WRITE_LIMIT))
+        try:
+            code: int | None = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.wait()
+            code = None
+        out.seek(0)
+        err.seek(0)
+        return code is None, code, out.read(), err.read()
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
@@ -225,6 +235,15 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         return
+
+
+def file_modes(work: Path) -> dict[str, str]:
+    """Permission bits of every file and every empty folder."""
+    return {
+        path.relative_to(work).as_posix(): oct(stat.S_IMODE(path.stat().st_mode))
+        for path in work.rglob("*")
+        if not path.is_symlink() and not (path.is_dir() and any(path.iterdir()))
+    }
 
 
 def _snapshot(work: Path) -> dict[str, bytes]:

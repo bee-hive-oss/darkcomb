@@ -42,6 +42,7 @@ import tempfile
 import threading
 import tomllib
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -57,6 +58,11 @@ from darkcomb.guard import require_actions
 from darkcomb.shrink.shrink import shrink
 
 SCHEMA = "darkcomb.crash-triage.v1"
+# `docker exec` says this and exits 1, 126 or 127 when it could not start the binary.
+_NOT_STARTED = re.compile(
+    r"Error response from daemon|OCI runtime exec failed|error during connect"
+    r"|Cannot connect to the Docker daemon"
+)
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_MAX_CALLS = 300
 DEFAULT_UPSTREAM_VERSION = "2.8.1"
@@ -346,6 +352,26 @@ def binary_runner(
     return run
 
 
+def require_running(binary: str) -> None:
+    """Stop when the binary cannot start, for example because its container is gone.
+
+    Every replay then comes back as no-repro, and most no-repro inputs are deleted later.
+    """
+    env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
+    argv = [str(Path(binary).expanduser().resolve()), "--version"]
+    try:
+        done = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"the binary does not run, nothing recorded: {exc}") from exc
+    if done.returncode != 0:
+        said = done.stderr[-500:].decode("utf-8", "replace").strip()
+        raise SystemExit(
+            f"the binary does not run, nothing recorded: exit {done.returncode} {said}"
+        )
+
+
 def read_args(sidecar: Path) -> tuple[str, ...]:
     """Patch arguments from a crash's `.argv` sidecar (without the binary)."""
     if not sidecar.is_file():
@@ -625,6 +651,7 @@ def triage_shard(
     tmin_timeout: float = DEFAULT_TMIN_TIMEOUT,
     timeout: float = DEFAULT_TIMEOUT,
     batch_size: int | None = None,
+    check: Callable[[], None] | None = None,
     memory_mb: int | None = None,
 ) -> dict[str, int]:
     """Replay this shard's new inputs and write only this shard's files.
@@ -662,6 +689,7 @@ def triage_shard(
     notes: list[tuple[str, str, str, str]] = []
     best: dict[str, tuple[bytes, Replay, str, tuple[str, ...]]] = {}
     seen: set[str] = set()
+    not_started = 0
     for name, path in list_inputs(corpus, tool):
         data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
@@ -681,6 +709,10 @@ def triage_shard(
             continue
         args = read_args(path.with_name(path.name + ".argv"))
         result = run(data, args)
+        if result.kind == "no-repro" and _NOT_STARTED.match(result.output):
+            # Nothing is known about this input, so the next run tries it again.
+            not_started += 1
+            continue
         counts["replayed"] += 1
         signature = result.signature
         if result.kind == "hang":
@@ -725,6 +757,10 @@ def triage_shard(
             prev = best.get(signature)
             if prev is None or len(data) < len(prev[0]):
                 best[signature] = (data, result, digest, args)
+    if (rows or not_started) and check is not None:
+        check()
+    if not_started:
+        counts["not_started"] = not_started
     for signature, (data, result, digest, args) in sorted(best.items()):
         if (triage_dir / signature).is_dir() or (out / signature).is_dir():
             # A bucket already exists here or in this shard's folder: do not minimize again.
@@ -853,6 +889,7 @@ def run_sanitize(args, run: Runner | None = None) -> int:
     shard = parse_shard(args.shard)
     if not args.binary or not Path(args.binary).is_file():
         raise SystemExit(f"sanitizer binary not found: {args.binary}")
+    check = partial(require_running, args.binary) if run is None else None
     batch_size = getattr(args, "batch_size", None)
     memory_mb = getattr(args, "memory_mb", None)
     if batch_size is not None and batch_size < 1:
@@ -874,6 +911,7 @@ def run_sanitize(args, run: Runner | None = None) -> int:
         tmin_timeout=args.tmin_timeout,
         timeout=args.timeout,
         batch_size=batch_size,
+        check=check,
         memory_mb=memory_mb,
     )
     print(

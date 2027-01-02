@@ -74,6 +74,8 @@ def run(root: Path, target: str) -> int:
         lines_found = counts["lines_found"]
         branches_hit = counts["branches_hit"]
         branches_found = counts["branches_found"]
+        if lines_hit == 0:
+            raise SystemExit("the test suite reached no line of the tool, so nothing is written")
         gap = _gap(
             lines_hit,
             lines_found,

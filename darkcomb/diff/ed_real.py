@@ -17,8 +17,8 @@ The dry-run compare and its ledger are not touched here.
 from __future__ import annotations
 
 import os
+import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from darkcomb.config import load_target, require_role, string_map, text_setting
+from darkcomb.diff import runner
 from darkcomb.diff.compare import (
     clustered_drafts,
     differences,
@@ -41,7 +42,12 @@ from darkcomb.diff.corpus import (
     mode_argv,
     seed_originals,
 )
-from darkcomb.diff.ledger import content_hash, load_ledger, save_ledger
+from darkcomb.diff.ledger import (
+    content_hash,
+    load_ledger,
+    refuse_inside_repo,
+    save_ledger,
+)
 from darkcomb.diff.runner import _require_binary
 
 ED_SCRIPT_DIFFERS = "ed script differs"
@@ -58,8 +64,9 @@ import sys
 def stable_argv(argv):
     # GNU patch gives ed a random temp output name, and the port gives it
     # its own temp name. Those names differ on every run, so the file
-    # operand is recorded as <file>. The flags and the script stay exact.
-    out = list(argv)
+    # operand is recorded as <file>. "-" is the old spelling of "-s", which
+    # GNU patch still uses. The other flags and the script stay exact.
+    out = ["-s" if arg == "-" else arg for arg in argv]
     if out and not out[-1].startswith("-"):
         out[-1] = "<file>"
     return out
@@ -225,13 +232,6 @@ def _snapshot(root: Path) -> dict[str, tuple[Any, ...]]:
     return found
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-
-
 def run_side(
     binary: str,
     data: bytes,
@@ -258,10 +258,11 @@ def run_side(
         fake.write_text(_FAKE_ED.replace("__PYTHON__", sys.executable), encoding="utf-8")
         fake.chmod(0o755)
         log = sandbox / LOG_NAME
+        source = sandbox / "input"
+        source.write_bytes(data)
         before = _snapshot(sandbox)
         original_path = os.environ.get("PATH", os.defpath)
         env = os.environ.copy()
-        env["LC_ALL"] = "C"
         env["PATH"] = str(bin_dir) + os.pathsep + original_path
         env["TMPDIR"] = str(tmp)
         env["HOME"] = str(tmp)
@@ -272,25 +273,9 @@ def run_side(
         preload = preload_library()
         if preload:
             env["LD_PRELOAD"] = preload
-        proc = subprocess.Popen(
-            ["patch", *argv],
-            executable=binary,
-            cwd=work,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
+        timed_out, code, stdout, stderr = runner._execute(
+            [binary, *argv], work, source, timeout, env
         )
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(input=data, timeout=timeout)
-            code: int | None = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
-            stdout, stderr = proc.communicate()
-            code = None
         after = _snapshot(sandbox)
         outside: list[str] = []
         for rel in sorted(set(before) | set(after)):
@@ -316,6 +301,7 @@ def run_side(
             "stdout": stdout,
             "stderr": stderr,
             "files": files,
+            "modes": runner.file_modes(work),
             "ed_log": record,
             "outside": outside,
         }
@@ -351,6 +337,8 @@ def compare_case(
     signature = divergence_signature(gnu_run, port_run)
     if extra:
         signature = signature + "|ed=" + ",".join(extra)
+    if ED_SCRIPT_DIFFERS in extra:
+        signature += _ed_difference(gnu_run["ed_log"], port_run["ed_log"])
     return {
         "input": name,
         "class": label,
@@ -361,6 +349,31 @@ def compare_case(
         "port": _public(port_run),
         "signature": signature,
     }
+
+
+def _ed_line(lines: list[bytes], index: int) -> str:
+    if index >= len(lines):
+        return "nothing"
+    line = lines[index]
+    if re.fullmatch(rb"[\d,]+[acdi]", line):
+        return "command"
+    if re.match(rb"[\s\d,$.+;'/-]*(?:[wWreE]\s*)?!", line):
+        return "shell escape"
+    if line.startswith(b"argv: ") or line in {b"w", b"q", b".", b"s/.//", b"end-record"}:
+        return line.decode("utf-8", "replace")
+    return "text"
+
+
+def _ed_difference(gnu_log: bytes, port_log: bytes) -> str:
+    """What kind of line differs first, so one ed finding does not hide the next."""
+    gnu, port = (
+        [line for line in log.splitlines() if not line.startswith(b"stdin-bytes: ")]
+        for log in (gnu_log, port_log)
+    )
+    index = 0
+    while index < min(len(gnu), len(port)) and gnu[index] == port[index]:
+        index += 1
+    return f"|gnu-ed={_ed_line(gnu, index)}|port-ed={_ed_line(port, index)}"
 
 
 def _public(run: dict[str, Any]) -> dict[str, Any]:
@@ -405,7 +418,10 @@ def run_ed_real(
         raise SystemExit(f"no inputs in {folder}")
     seen: set[str] = set()
     skipped = 0
+    if divergences is not None:
+        refuse_inside_repo(divergences)
     if ledger is not None:
+        refuse_inside_repo(ledger)
         seen = load_ledger(ledger)
     pending: list[tuple[Path, bytes, str]] = []
     for path in files:
@@ -431,8 +447,7 @@ def run_ed_real(
     known: list[dict[str, str]] = []
     matched = 0
     for digest, data, case in ran:
-        if ledger is not None:
-            seen.add(digest)
+        cases.append(case)
         label = known_label(root, target, case["input"], data, case, approved, names)
         special = case["class"] in {ED_SCRIPT_DIFFERS, FILE_OUTSIDE_TARGET}
         if label is not None and not special:
@@ -442,12 +457,16 @@ def run_ed_real(
             matched += 1
         else:
             fresh.append((case, data))
-        cases.append(case)
+            if divergences is None:
+                # Written nowhere, so the next run has to find it again.
+                continue
+        seen.add(digest)
     drafts = clustered_drafts(fresh)
-    if ledger is not None:
-        save_ledger(ledger, seen)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)
+    # Last: an input in the ledger is never looked at again.
+    if ledger is not None:
+        save_ledger(ledger, seen)
     report: dict[str, Any] = {
         "schema": "darkcomb.diff.v1",
         "target": target,

@@ -1519,13 +1519,26 @@ jobs:
           echo "::add-mask::$b64"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $b64"
-          if git -C "$repo" fetch -q --depth=1 origin "refs/fuzz/state/$FUZZ_TOOL/rust-$SHARD" 2>/dev/null; then
+          # Only a missing ref means that there is no save. After a failed read this run would save over it, and
+          # inputs that only the Rust build finds interesting are kept nowhere else.
+          state="refs/fuzz/state/$FUZZ_TOOL/rust-$SHARD"
+          for try in 1 2 3; do
+            found=0
+            git -C "$repo" ls-remote --exit-code origin "$state" > /dev/null || found=$?
+            [ "$found" != 0 ] || git -C "$repo" fetch -q --depth=1 origin "$state" || found=1
+            case $found in 0|2) break ;; esac
+            sleep $((try * 10))
+          done
+          if [ "$found" = 0 ]; then
             mkdir -p "$work/state-in"
             git -C "$repo" show FETCH_HEAD:state.tar.gz | tar -xz -C "$work/state-in"
             if [ -d "$work/state-in/corpus" ]; then
               find "$work/state-in/corpus" -type f -exec cp -n -t "$work/corpus" {} +
             fi
             echo "saved state for rust shard $SHARD: restored"
+          elif [ "$found" != 2 ]; then
+            echo "rust shard $SHARD: could not read its saved state" >&2
+            exit 1
           else
             echo "saved state for rust shard $SHARD: none"
           fi

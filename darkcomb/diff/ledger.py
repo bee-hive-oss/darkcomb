@@ -107,6 +107,11 @@ def compare_unseen(
     """Compare inputs whose hash is not in the ledger. Write divergences only."""
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise SystemExit("jobs must be a positive integer")
+    if not folder.is_dir():
+        raise SystemExit(f"inputs directory is missing: {folder}")
+    refuse_inside_repo(ledger)
+    if divergences is not None:
+        refuse_inside_repo(divergences)
     config = load_target(root, target)
     require_role(config, "compare")
     gnu = gnu_binary or os.environ.get("DARKCOMB_GNU_BINARY") or config["gnu_binary"]
@@ -142,12 +147,14 @@ def compare_unseen(
             ran = list(pool.map(one, pending))
     fresh: list[tuple[dict[str, Any], bytes]] = []
     for digest, data, case in ran:
-        seen.add(digest)
         label = known_label(root, target, case["input"], data, case, approved, names)
         if label is None and not case["agree"]:
             fresh.append((case, data))
+            if divergences is None:
+                # Written nowhere, so the next run has to find it again.
+                continue
+        seen.add(digest)
     drafts = clustered_drafts(fresh)
-    save_ledger(ledger, seen)
     if divergences is not None and drafts:
         _write_divergences(divergences, drafts)
     report: dict[str, Any] = {
@@ -164,4 +171,6 @@ def compare_unseen(
         report["buckets"] = bucket_new_divergences(
             divergences, fresh, replay, shrink_max_calls
         )
+    # Last: an input in the ledger is never looked at again.
+    save_ledger(ledger, seen)
     return report

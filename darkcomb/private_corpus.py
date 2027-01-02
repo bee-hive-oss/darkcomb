@@ -4,7 +4,8 @@ The hang and dry-run inputs, the findings, the ranked and dark-spot lists, the
 blind-spot lists, and the approved divergences are kept in the private corpus
 repo under ``targets/patch/``, not in this repo, because this repo is mirrored
 to a public one. A private checkout is looked for in ``$DARKCOMB_CORPUS``, then
-in ``_corpus/`` beside this repo (where the fuzz workflow checks it out).
+in ``_corpus/`` beside this repo, then in ``$RUNNER_TEMP/_corpus`` (where the
+fuzz workflow checks it out).
 """
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ def checkout() -> Path | None:
     if env:
         candidates.append(Path(env).expanduser())
     candidates.append(repo_root() / "_corpus")
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp:
+        candidates.append(Path(runner_temp) / "_corpus")
     for base in candidates:
         if (base / TOOL_DIR).is_dir():
             return base

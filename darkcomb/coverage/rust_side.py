@@ -526,6 +526,12 @@ def _produce(
             suite_line = line.strip()
             break
     print(f"gnu suite {suite_line or suite.returncode}", flush=True)
+    # A failed test is normal here. No passed test means the suite did not run.
+    if not suite_line or suite_line.startswith("0/"):
+        raise SystemExit(
+            f"the test suite passed nothing (exit {suite.returncode}), "
+            f"so nothing is written: {suite.stderr.strip()[-500:]}"
+        )
     output = Path(os.environ.get("DARKCOMB_LLVM_COV_OUT", coverage_out))
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(

@@ -199,6 +199,7 @@ jobs:
                   )
 
           protected_failures: list[str] = []
+          test_failures: list[str] = []
           bouncer = base / ".github" / "outside_bouncer.py"
           if bouncer.is_file():
               import outside_bouncer  # noqa: E402
@@ -230,6 +231,13 @@ jobs:
                       allowed = format_check.parse_allowed_paths(body or "")
                       if allowed:
                           add_protected_hits(allowed)
+                          for hit in outside_bouncer.existing_test_paths_in_allowed(allowed, paths):
+                              test_failures.append(
+                                  f"Existing test `{hit}` is listed in Allowed files."
+                              )
+                          if outside_bouncer.new_test_paths_in_allowed(allowed, paths):
+                              for prob in outside_bouncer.test_proof_problems(body, paths):
+                                  test_failures.append(prob)
               else:
                   if linked_issue is not None:
                       ibody = linked_issue.get("body")
@@ -237,14 +245,23 @@ jobs:
                           allowed = format_check.parse_allowed_paths(ibody or "")
                           if allowed:
                               add_protected_hits(allowed)
+                              if outside_bouncer.new_test_paths_in_allowed(allowed, paths):
+                                  for prob in outside_bouncer.test_proof_problems(ibody or "", paths):
+                                      test_failures.append(prob)
                   if changed_files:
                       add_protected_hits(sorted(changed_files))
+                      for hit in sorted(changed_files):
+                          if outside_bouncer.is_test_path(hit) and hit in paths:
+                              test_failures.append(
+                                  f"Existing test `{hit}` is modified in this pull request."
+                              )
 
-          failed = bool(problems or protected_failures)
+          failed = bool(problems or protected_failures or test_failures)
           if not failed:
               note("### Format check\n\nPassed.")
               if bouncer.is_file():
                   note("### Protected files check\n\nPassed.")
+                  note("### Test policy check\n\nPassed.")
               sys.exit(0)
 
           if problems:
@@ -254,6 +271,12 @@ jobs:
           if protected_failures:
               block = "### Protected files check\n\nFailed.\n\n" + "\n".join(
                   f"- {line}" for line in protected_failures
+              )
+              note(block)
+              print(block, file=sys.stderr)
+          if test_failures:
+              block = "### Test policy check\n\nFailed.\n\n" + "\n".join(
+                  f"- {line}" for line in test_failures
               )
               note(block)
               print(block, file=sys.stderr)

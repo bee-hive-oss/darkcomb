@@ -65,7 +65,9 @@ name: Fuzz
 # outside URL once, checked, and saved as a release asset. A copy that fails its SHA256 check fails the job.
 #
 # Images (fj-gh-sync #53, #54): before each C or Rust image build the job pulls
-# ghcr.io/bee-hive-oss/<repo>-fuzz-c:main or -fuzz-rust:main. If the pull fails it builds locally.
+# ghcr.io/bee-hive-oss/<repo>-fuzz-c:main or -fuzz-rust:main. If the pull fails it builds locally. So do the
+# jobs that run the C image, but not the preflight, when its fuzz.inputs label is not the tree id of the
+# Containerfile's folder in this commit.
 # The private corpus is always cloned into $RUNNER_TEMP/_corpus, outside GITHUB_WORKSPACE.
 #
 # Full layout (fj-gh-sync #54): every full run uses 18 of the 20 free concurrent jobs and leaves 2 free.
@@ -145,6 +147,8 @@ env:
   RUN_COMPARE_SHARDS: "2"
   RUN_TRIAGE_SHARDS: "2"
   MIN_NEW_COV: "5"
+  # Both jobs that can build the Rust fuzz image themselves need it.
+  CARGO_FUZZ_VERSION: "0.13.2"
 
 jobs:
   plan:
@@ -339,6 +343,8 @@ jobs:
           set -euo pipefail
           repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
           remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c:main"
+          # Any published image will do here: this only looks for the programs. Building it could need a mirror
+          # that is down, and then nothing would run tonight.
           if docker pull "$remote_image" && docker tag "$remote_image" fuzz-image; then
             echo "image: pulled $remote_image"
           else
@@ -642,7 +648,12 @@ jobs:
           set -euo pipefail
           repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
           remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c:main"
-          if docker pull "$remote_image" && docker tag "$remote_image" fuzz-image; then
+          # The published image is rebuilt after a push, while this run may already be going. Use it only when it
+          # was built from the files of this commit.
+          inputs=$(git rev-parse "HEAD:./$(dirname "$FUZZ_CONTAINERFILE")")
+          if docker pull "$remote_image" \
+            && [ "$(docker image inspect -f '{{index .Config.Labels "fuzz.inputs"}}' "$remote_image")" = "$inputs" ] \
+            && docker tag "$remote_image" fuzz-image; then
             echo "image: pulled $remote_image"
           else
             echo "image: local build"
@@ -1474,7 +1485,6 @@ jobs:
       # only when its fuzz/ tree is the pinned tree.
       PATCH_RS_FUZZ_PIN: 13fcdb16c70f1047900a26d989a42b32ba2680bd
       PATCH_RS_FUZZ_TREE: ebcc3798dd1e2fc28959c79167a5c44c7d719491
-      CARGO_FUZZ_VERSION: "0.13.2"
     steps:
       - name: Check out the tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1959,7 +1969,12 @@ jobs:
           fi
           repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
           remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c:main"
-          if docker pull "$remote_image" && docker tag "$remote_image" fuzz-image; then
+          # The published image is rebuilt after a push, while this run may already be going. Use it only when it
+          # was built from the files of this commit.
+          inputs=$(git rev-parse "HEAD:./$(dirname "$FUZZ_CONTAINERFILE")")
+          if docker pull "$remote_image" \
+            && [ "$(docker image inspect -f '{{index .Config.Labels "fuzz.inputs"}}' "$remote_image")" = "$inputs" ] \
+            && docker tag "$remote_image" fuzz-image; then
             echo "image: pulled $remote_image"
           else
             echo "image: local build"
@@ -2678,7 +2693,12 @@ jobs:
           set -euo pipefail
           repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
           remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c:main"
-          if docker pull "$remote_image" && docker tag "$remote_image" fuzz-image; then
+          # The published image is rebuilt after a push, while this run may already be going. Use it only when it
+          # was built from the files of this commit.
+          inputs=$(git rev-parse "HEAD:./$(dirname "$FUZZ_CONTAINERFILE")")
+          if docker pull "$remote_image" \
+            && [ "$(docker image inspect -f '{{index .Config.Labels "fuzz.inputs"}}' "$remote_image")" = "$inputs" ] \
+            && docker tag "$remote_image" fuzz-image; then
             echo "image: pulled $remote_image"
           else
             echo "image: local build"
@@ -2907,7 +2927,12 @@ jobs:
           set -euo pipefail
           repo_name=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
           remote_image="ghcr.io/bee-hive-oss/${repo_name}-fuzz-c:main"
-          if docker pull "$remote_image" && docker tag "$remote_image" fuzz-image; then
+          # The published image is rebuilt after a push, while this run may already be going. Use it only when it
+          # was built from the files of this commit.
+          inputs=$(git rev-parse "HEAD:./$(dirname "$FUZZ_CONTAINERFILE")")
+          if docker pull "$remote_image" \
+            && [ "$(docker image inspect -f '{{index .Config.Labels "fuzz.inputs"}}' "$remote_image")" = "$inputs" ] \
+            && docker tag "$remote_image" fuzz-image; then
             echo "image: pulled $remote_image"
           else
             echo "image: local build"

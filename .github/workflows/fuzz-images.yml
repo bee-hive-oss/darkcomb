@@ -9,8 +9,7 @@ on:
   push:
     branches: ["main"]
     paths:
-      - "containers/Containerfile*"
-      - "containers/*.sh"
+      - "containers/**"
       - ".download-cache/**"
       - ".github/workflows/fuzz-images.yml"
       - ".github/Containerfile.rust-fuzz"
@@ -297,7 +296,9 @@ jobs:
           }
           trap cleanup EXIT
           labels=(--label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
-                  --label "org.opencontainers.image.revision=$GITHUB_SHA")
+                  --label "org.opencontainers.image.revision=$GITHUB_SHA"
+                  # The files this image was built from. fuzz.yml builds its own when its commit differs.
+                  --label "fuzz.inputs=$(git rev-parse "HEAD:./$(dirname "$file")")")
           if [ "$engine" = podman ]; then
             podman build --format oci "${labels[@]}" -t "$sha_tag" -t "$main_tag" -f "$file" "$context"
             printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --authfile "$auth/config.json"

@@ -10,7 +10,9 @@ other than the target file, its backup, reject and output files, the staged
 originals and the fake ed log is "file outside target".
 
 The fake ed drops shell escape lines before it hands the script to the
-real ed, so the check never runs a recorded shell escape itself.
+real ed, and the real ed runs in restricted mode in the folder of its file.
+So the check never runs a recorded shell escape itself, and ed cannot write
+outside that folder.
 The dry-run compare and its ledger are not touched here.
 """
 
@@ -98,12 +100,19 @@ def shell_escape(line):
 kept = b"".join(
     line for line in data.splitlines(keepends=True) if not shell_escape(line)
 )
-# Do not let the preload redirect the real ed back to this fake ed.
+# Do not let the preload redirect the real ed back to this fake ed. The
+# library is already loaded here, so it must not find DARKCOMB_FAKE_ED either.
 os.environ.pop("LD_PRELOAD", None)
+os.environ.pop("DARKCOMB_FAKE_ED", None)
 real = shutil.which("ed", path=os.environ.get("DARKCOMB_REAL_PATH", ""))
 if real is None:
     sys.exit(0)
-proc = subprocess.run([real, *argv], input=kept)
+# shell_escape does not know every form ("wq !cmd", "g/x/!cmd"). Restricted
+# mode refuses shell commands and any file name with a slash.
+folder = None
+if argv and not argv[-1].startswith("-"):
+    folder, argv[-1] = os.path.split(argv[-1])
+proc = subprocess.run([real, "-r", *argv], input=kept, cwd=folder or None)
 sys.exit(proc.returncode)
 '''
 
@@ -393,6 +402,9 @@ def run_ed_real(
     port = port_binary or os.environ.get("DARKCOMB_PORT_BINARY") or config["port_binary"]
     _require_binary(gnu)
     _require_binary(port)
+    if preload_library() is None:
+        # A side that runs /usr/bin/ed by absolute path would reach the real ed.
+        raise SystemExit("--ed-real needs gcc or cc to redirect ed")
     limit = float(config["timeout_seconds"])
     originals = seed_originals(root, text_setting(config, "stage", "originals"))
     approved = load_divergences(root, target)
